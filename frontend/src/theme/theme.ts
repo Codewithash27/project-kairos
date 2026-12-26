@@ -49,14 +49,6 @@ const motion = {
     '0%': { backgroundPosition: '-400px 0' },
     '100%': { backgroundPosition: '400px 0' },
   },
-  '@keyframes robotFloat': {
-    '0%, 100%': { transform: 'translateY(0)' },
-    '50%': { transform: 'translateY(-4px)' },
-  },
-  '@keyframes robotBlink': {
-    '0%, 92%, 100%': { transform: 'scaleY(1)' },
-    '95%': { transform: 'scaleY(0.1)' },
-  },
   '.ink-stagger > *': { animation: `inkRise .45s ${ease} both`, ...staggerDelays },
   '@media (prefers-reduced-motion: reduce)': {
     '*, *::before, *::after': {

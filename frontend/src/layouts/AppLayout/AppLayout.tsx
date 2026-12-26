@@ -307,7 +307,7 @@ export function AppLayout() {
         <Box
           id="main-content"
           component="main"
-          sx={{ flex: 1, overflow: 'auto', px: { xs: 1.5, sm: 2.5, lg: 3 }, pt: { xs: 2, md: 2.5 }, pb: { xs: 11, md: 4 } }}
+          sx={{ flex: 1, overflow: 'auto', px: { xs: 1.5, sm: 2.5, lg: 3 }, pt: { xs: 2, md: 2.5 }, pb: { xs: 16, md: 13 } }}
         >
           <Box sx={{ maxWidth: 1480, mx: 'auto' }}>
             {/* Re-keyed per route so every page fades in. */}

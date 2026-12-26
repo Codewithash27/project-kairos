@@ -27,14 +27,13 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { api } from '../services/api/client'
 import { useAuth } from '../store/auth-context'
-import { deepShadow } from '../theme/theme'
-import { RobotAvatar } from './RobotAvatar'
+import { deepShadow, serif } from '../theme/theme'
+import { KaiDesk, KaiFigure } from './Kai'
 
 type Message = { role: 'user' | 'assistant'; content: string; at: Date; error?: boolean; question?: string }
 type Status = { enabled: boolean; online: boolean }
 
 const INK = 'var(--c-ink)'
-const LINE = 'var(--c-raise)'
 const MUTED = 'var(--c-soft)'
 
 const SUGGESTIONS = [
@@ -48,6 +47,9 @@ const shimmer = keyframes`
   0% { background-position: -200px 0; }
   100% { background-position: 200px 0; }
 `
+
+/** Buttons that lie on Kai's picture, which is dark in both themes. */
+const onPicture = { color: '#fff', bgcolor: 'rgba(28,16,34,.55)', '&:hover': { bgcolor: 'rgba(28,16,34,.85)' } }
 
 const time = (d: Date) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 
@@ -102,10 +104,6 @@ function Rich({ text }: { text: string }) {
   return <Stack spacing={1}>{blocks}</Stack>
 }
 
-function AssistantMark({ size = 28 }: { size?: number }) {
-  return <RobotAvatar size={size} animated={size > 30} />
-}
-
 function AssistantMessage({ message, onRetry }: { message: Message; onRetry: (q: string) => void }) {
   const [copied, setCopied] = useState(false)
   if (message.error) {
@@ -130,8 +128,7 @@ function AssistantMessage({ message, onRetry }: { message: Message; onRetry: (q:
   return (
     <Box sx={{ '&:hover .msg-actions': { opacity: 1 } }}>
       <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 0.75 }}>
-        <AssistantMark size={20} />
-        <Typography sx={{ fontSize: 12, fontWeight: 600, color: INK }}>NEXUS AI</Typography>
+        <Typography sx={{ fontSize: 12, fontWeight: 600, color: INK }}>Kai</Typography>
         <Typography sx={{ fontSize: 12, color: MUTED }}>{time(message.at)}</Typography>
         <Box sx={{ flex: 1 }} />
         <Tooltip title={copied ? 'Copied' : 'Copy answer'}>
@@ -150,7 +147,7 @@ function AssistantMessage({ message, onRetry }: { message: Message; onRetry: (q:
           </IconButton>
         </Tooltip>
       </Stack>
-      <Box sx={{ fontSize: 14, lineHeight: 1.6, color: 'var(--c-soft)', pl: 3.5, wordBreak: 'break-word' }}>
+      <Box sx={{ fontSize: 14, lineHeight: 1.6, color: INK, bgcolor: 'var(--c-raise)', borderRadius: '4px 14px 14px 14px', px: 1.75, py: 1.5, wordBreak: 'break-word' }}>
         <Rich text={message.content} />
       </Box>
     </Box>
@@ -174,11 +171,10 @@ function Working() {
   return (
     <Box aria-live="polite">
       <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1 }}>
-        <AssistantMark size={20} />
         <Typography sx={{ fontSize: 12, fontWeight: 600, color: INK }}>{step}…</Typography>
         <Typography sx={{ fontSize: 12, color: MUTED, fontVariantNumeric: 'tabular-nums' }}>{seconds}s</Typography>
       </Stack>
-      <Stack spacing={0.75} sx={{ pl: 3.5 }}>
+      <Stack spacing={0.75}>
         <Box sx={{ ...bar, width: '92%' }} />
         <Box sx={{ ...bar, width: '76%' }} />
         <Box sx={{ ...bar, width: '54%' }} />
@@ -238,6 +234,7 @@ export function AiAssistant() {
 
   if (!allowed || !status?.enabled) return null
   const online = status.online
+  const started = messages.length > 0
   const firstName = user?.full_name?.split(' ')[0]
 
   async function send(text: string) {
@@ -267,16 +264,17 @@ export function AiAssistant() {
       <Fade in={open} unmountOnExit timeout={{ enter: 160, exit: 120 }}>
         <Paper
           role="dialog"
-          aria-label="NEXUS AI assistant"
+          aria-label="Kai, the assistant"
           elevation={0}
           sx={{
             position: 'fixed',
             zIndex: (t) => t.zIndex.drawer - 1,
             right: phone ? 0 : 24,
             left: phone ? 0 : 'auto',
-            bottom: phone ? 0 : 88,
-            width: phone ? '100%' : 400,
-            height: phone ? '88dvh' : 'min(600px, calc(100dvh - 120px))',
+            bottom: phone ? 0 : 24,
+            width: phone ? '100%' : 420,
+            height: phone ? '88dvh' : `min(${started ? 640 : 570}px, calc(100dvh - 48px))`,
+            transition: 'height .28s cubic-bezier(0.22, 1, 0.36, 1)',
             display: 'flex',
             flexDirection: 'column',
             border: '1px solid var(--c-line)',
@@ -288,56 +286,68 @@ export function AiAssistant() {
             animation: 'inkPop .22s cubic-bezier(0.22, 1, 0.36, 1) both',
           }}
         >
-          {/* Header */}
-          <Stack
-            direction="row"
-            alignItems="center"
-            spacing={1.5}
+          {/* Kai at his desk: tall with a greeting at first, a slim bar once the talk has started */}
+          <Box
             sx={{
-              px: 2,
-              py: 1.5,
-              borderBottom: `1px solid ${LINE}`,
+              position: 'relative',
+              flexShrink: 0,
+              height: started ? 84 : { xs: 184, sm: 204 },
+              overflow: 'hidden',
+              color: '#fff',
+              bgcolor: '#3a2146',
+              transition: 'height .28s cubic-bezier(0.22, 1, 0.36, 1)',
+              '@media (max-height: 620px)': { height: started ? 84 : 148 },
             }}
           >
-            <AssistantMark size={40} />
-            <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography sx={{ fontWeight: 700, fontSize: 15.5, color: INK, lineHeight: 1.3, letterSpacing: '0.02em' }}>NEXUS AI</Typography>
-              <Stack direction="row" alignItems="center" spacing={0.75}>
-                <Box sx={{ width: 7, height: 7, borderRadius: '50%', bgcolor: online ? 'var(--c-good)' : 'var(--c-warm)' }} />
-                <Typography sx={{ fontSize: 12, color: MUTED }}>
-                  {online ? 'Online · live CRM data, read only' : 'Unavailable right now'}
+            {started ? (
+              <Box sx={{ position: 'absolute', left: 14, bottom: 0 }}>
+                <KaiFigure height={76} />
+              </Box>
+            ) : (
+              <KaiDesk />
+            )}
+            <Box
+              sx={
+                started
+                  ? { position: 'absolute', left: 84, top: 0, bottom: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }
+                  : { position: 'absolute', left: 20, bottom: 34, width: '50%' }
+              }
+            >
+              <Typography component="h2" sx={{ fontFamily: serif, fontWeight: 600, fontSize: started ? 19 : { xs: 22, sm: 25 }, lineHeight: 1.2, color: 'inherit' }}>
+                {started ? 'Kai' : firstName ? `Hi ${firstName}, I’m\u00a0Kai` : 'Hi, I’m\u00a0Kai'}
+              </Typography>
+              {!started && (
+                <Typography sx={{ fontSize: 13, lineHeight: 1.45, color: '#e6dbeb', mt: 0.75 }}>
+                  I look things up in your CRM so you don’t have to.
                 </Typography>
+              )}
+              <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mt: started ? 0.25 : 1 }}>
+                <Box sx={{ width: 7, height: 7, borderRadius: '50%', bgcolor: online ? '#8bd0ab' : '#f0b777' }} />
+                <Typography sx={{ fontSize: 12, color: '#e6dbeb' }}>{online ? 'Online' : 'Unavailable right now'}</Typography>
               </Stack>
             </Box>
-            {messages.length > 0 && (
-              <Tooltip title="New conversation">
-                <IconButton size="small" aria-label="New conversation" onClick={() => setMessages([])} sx={{ color: MUTED }}>
-                  <EditNoteRoundedIcon fontSize="small" />
+            <Stack direction="row" spacing={0.5} sx={{ position: 'absolute', top: 10, right: 10 }}>
+              {started && (
+                <Tooltip title="New conversation">
+                  <IconButton size="small" aria-label="New conversation" onClick={() => setMessages([])} sx={onPicture}>
+                    <EditNoteRoundedIcon fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              )}
+              <Tooltip title="Close (Esc)">
+                <IconButton size="small" aria-label="Close Kai" onClick={() => setOpen(false)} sx={onPicture}>
+                  <CloseRoundedIcon fontSize="small" />
                 </IconButton>
               </Tooltip>
-            )}
-            <Tooltip title="Close (Esc)">
-              <IconButton size="small" aria-label="Close assistant" onClick={() => setOpen(false)} sx={{ color: MUTED }}>
-                <CloseRoundedIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-          </Stack>
+            </Stack>
+          </Box>
 
           {/* Conversation */}
           <Stack ref={listRef} spacing={2.5} sx={{ flex: 1, overflowY: 'auto', px: 2, py: 2.5, bgcolor: 'transparent' }}>
             {messages.length === 0 && (
               <Box>
-                <Typography sx={{ fontSize: 18, fontWeight: 600, color: INK, letterSpacing: '-0.01em' }}>
-                  {firstName ? `What do you need, ${firstName}?` : 'What do you need?'}
-                </Typography>
-                <Typography variant="body2" sx={{ color: MUTED, mt: 0.5, mb: 2.5 }}>
-                  Ask about leads, follow-ups, calls or the pipeline. Answers use only the records you can see.
-                </Typography>
-                <Typography sx={{ fontSize: 11, fontWeight: 600, color: MUTED, mb: 1 }}>
-                  Try asking
-                </Typography>
-                <Box sx={{ border: `1px solid ${LINE}`, borderRadius: 2, overflow: 'hidden' }}>
-                  {SUGGESTIONS.map(({ icon: Icon, text }, i) => (
+                <Stack spacing={1}>
+                  {SUGGESTIONS.map(({ icon: Icon, text }) => (
                     <ButtonBase
                       key={text}
                       onClick={() => void send(text)}
@@ -347,18 +357,21 @@ export function AiAssistant() {
                         justifyContent: 'flex-start',
                         gap: 1.5,
                         px: 1.5,
-                        py: 1.25,
+                        py: 1.5,
                         textAlign: 'left',
-                        borderTop: i ? `1px solid ${LINE}` : 0,
+                        borderRadius: '14px',
+                        bgcolor: 'var(--c-raise)',
                         color: INK,
                         fontSize: 13.5,
                         fontFamily: 'inherit',
-                        '&:hover': { bgcolor: 'var(--c-hover)' },
+                        transition: 'background-color .15s',
+                        '&:hover': { bgcolor: 'var(--c-tint)' },
+                        '&.Mui-disabled': { opacity: 0.55 },
                         '&:hover .go': { opacity: 1, transform: 'translateX(0)' },
-                        '&:focus-visible': { bgcolor: 'var(--c-raise)' },
+                        '&:focus-visible': { outline: '2px solid var(--c-main)', outlineOffset: 2 },
                       }}
                     >
-                      <Icon sx={{ fontSize: 18, color: MUTED }} />
+                      <Icon sx={{ fontSize: 19, color: 'var(--c-main)' }} />
                       <Box sx={{ flex: 1 }}>{text}</Box>
                       <ArrowForwardRoundedIcon
                         className="go"
@@ -366,7 +379,7 @@ export function AiAssistant() {
                       />
                     </ButtonBase>
                   ))}
-                </Box>
+                </Stack>
               </Box>
             )}
             {messages.map((m, i) =>
@@ -430,10 +443,10 @@ export function AiAssistant() {
                     void send(input)
                   }
                 }}
-                placeholder={online ? 'Ask a question…' : 'The assistant is unavailable'}
+                placeholder={online ? 'Ask Kai a question' : 'Kai is unavailable right now'}
                 disabled={!online}
                 sx={{ flex: 1, fontSize: 14, py: 0.5 }}
-                inputProps={{ 'aria-label': 'Ask NEXUS AI' }}
+                inputProps={{ 'aria-label': 'Ask Kai' }}
               />
               <IconButton
                 type="submit"
@@ -452,57 +465,46 @@ export function AiAssistant() {
               </IconButton>
             </Box>
             <Typography sx={{ fontSize: 11, color: 'var(--c-faint)', mt: 0.75, px: 0.5 }}>
-              Enter to send · Shift + Enter for a new line
+              Kai reads only the records you can see, and changes nothing.
             </Typography>
           </Box>
         </Paper>
       </Fade>
 
-      {!(phone && open) && (
-        <Tooltip title={open ? 'Close NEXUS AI' : 'NEXUS AI (Ctrl + /)'} placement="left">
+      {!open && (
+        <Tooltip title="Ask Kai (Ctrl + /)" placement="left">
           <ButtonBase
-            onClick={() => setOpen((v) => !v)}
-            aria-label={open ? 'Close NEXUS AI' : 'Open NEXUS AI assistant'}
-            aria-expanded={open}
+            onClick={() => setOpen(true)}
+            aria-label="Open Kai, the assistant"
+            aria-expanded={false}
             sx={{
               position: 'fixed',
               zIndex: (t) => t.zIndex.drawer - 1,
-              right: phone ? 16 : 24,
-              bottom: phone ? 72 : 24,
-              height: 54,
-              minWidth: 54,
-              pl: open || phone ? 0 : 0.75,
-              pr: open || phone ? 0 : 2,
-              gap: 1,
-              borderRadius: 999,
-              color: 'var(--c-navink)',
-              bgcolor: 'var(--c-navon)',
-              fontSize: 14,
-              fontWeight: 700,
-              letterSpacing: '0.02em',
-              fontFamily: 'inherit',
+              right: { xs: 14, sm: 24 },
+              bottom: { xs: 'calc(72px + env(safe-area-inset-bottom))', sm: 18 },
+              height: { xs: 40, sm: 48 },
+              pl: { xs: 0, sm: 9 },
+              pr: { xs: 0, sm: 2.5 },
+              width: { xs: 47, sm: 'auto' },
+              borderRadius: '16px',
+              color: '#fff',
+              background: 'linear-gradient(180deg, #59366a, #3a2146)',
+              border: '1px solid #7b568c',
               boxShadow: deepShadow,
-              transition: 'transform .2s',
-              '&:hover': { transform: 'translateY(-2px)' },
+              fontFamily: 'inherit',
+              '& .kai': { transition: 'transform .22s cubic-bezier(0.22, 1, 0.36, 1)', transformOrigin: '50% 100%' },
+              '&:hover .kai': { transform: 'scale(1.06)' },
               '&:focus-visible': { outline: '2px solid var(--c-main)', outlineOffset: 2 },
             }}
           >
-            {open ? <CloseRoundedIcon sx={{ fontSize: 24 }} /> : <RobotAvatar size={42} />}
-            {!open && !phone && <span>NEXUS AI</span>}
-            {!open && (
-              <Box
-                sx={{
-                  position: 'absolute',
-                  top: 4,
-                  right: phone ? 4 : 6,
-                  width: 9,
-                  height: 9,
-                  borderRadius: '50%',
-                  bgcolor: online ? 'var(--c-good)' : 'var(--c-warm)',
-                  border: `2px solid ${INK}`,
-                }}
-              />
-            )}
+            {/* He sits in the button: the body ends at its lower edge, the head rises above it. */}
+            <Box className="kai" sx={{ position: 'absolute', left: { xs: 0, sm: 10 }, bottom: 0, borderRadius: '0 0 14px 14px', overflow: 'hidden' }}>
+              <KaiFigure height={phone ? 60 : 74} />
+            </Box>
+            <Box sx={{ display: { xs: 'none', sm: 'block' }, textAlign: 'left' }}>
+              <Typography sx={{ fontSize: 14, fontWeight: 600, lineHeight: 1.2, color: 'inherit' }}>Ask Kai</Typography>
+              {!online && <Typography sx={{ fontSize: 11, lineHeight: 1.3, color: '#f0c79a' }}>Unavailable</Typography>}
+            </Box>
           </ButtonBase>
         </Tooltip>
       )}

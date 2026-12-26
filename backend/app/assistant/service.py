@@ -110,6 +110,15 @@ def check_rate_limit(user: User) -> None:
 # ---------------------------------------------------------------------------
 
 
+# What Kai knows about the app it works in. Who made it is AshGPT's own fixed rule.
+ABOUT = (
+    "Kairos is a CRM for sales teams: leads, a pipeline, follow-ups with calls and WhatsApp messages, projects, "
+    "team, and reports. Your name is Kai. If someone asks your name or what you are, say you are Kai, the assistant "
+    "of Kairos, and what you can look up: leads, lead numbers, follow-ups that are due, and recent calls. "
+    "You are calm, clear and to the point. Do not introduce yourself in every answer."
+)
+
+
 def _who(user: User) -> str:
     roles = ", ".join(_ROLE_NAMES.get(link.role.name, link.role.name) for link in user.user_roles) or "User"
     return f"{user.full_name} ({roles})"
@@ -119,7 +128,13 @@ def ask(db: Session, user: User, question: str, history: list[dict]) -> dict:
     if not assistant_configured():
         raise _unavailable("The AI assistant is not set up. Add ASHGPT_URL and ASHGPT_KEY to backend/.env.")
     tools = tool_specs()
-    context = {"app": "Kairos", "today": datetime.now(IST).strftime("%A %d %B %Y (%Y-%m-%d)"), "user": _who(user)}
+    context = {
+        "app": "Kairos",
+        "assistant": "Kai",
+        "about": ABOUT,
+        "today": datetime.now(IST).strftime("%A %d %B %Y (%Y-%m-%d)"),
+        "user": _who(user),
+    }
     steps: list[dict] = []
     used: list[str] = []
     for _ in range(MAX_ROUNDS):

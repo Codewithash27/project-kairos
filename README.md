@@ -35,6 +35,12 @@ Built by **Codewithash27**. Version 2.0 Beta.
 | **Leads** | **Light theme** |
 | ![Leads](docs/images/leads.webp) | ![Light theme](docs/images/home-light.webp) |
 
+## Kai, the assistant
+
+![Kai](docs/images/kai.webp)
+
+Kai answers questions about leads, follow-ups and calls in plain words, in English, Hindi or Hinglish. Kai reads only the records that person is allowed to see, and changes nothing.
+
 All names, numbers and businesses in the pictures are invented.
 
 ## Built with
@@ -79,7 +85,7 @@ You need Python 3.12, Node 22 and either Docker or your own PostgreSQL 16.
    ```
    Open http://localhost:5173.
 
-The AI assistant is optional. It needs a separate assistant service, set with `ASHGPT_URL` and `ASHGPT_KEY`. Everything else works without it.
+Kai is optional and needs a separate assistant service, set with `ASHGPT_URL` and `ASHGPT_KEY`. Everything else works without it.
 
 ## Checks
 

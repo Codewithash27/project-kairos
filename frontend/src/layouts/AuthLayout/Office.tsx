@@ -30,7 +30,7 @@ export function Office() {
       />
       <Box
         component="img"
-        src="/sign-in/office-room.webp?v=kairos"
+        src="/sign-in/office-room.webp?v=kai"
         alt=""
         sx={{ ...layer, transform: 'translate(calc(var(--x, 0) * -9px), calc(var(--y, 0) * -4px)) scale(1.03)' }}
       />

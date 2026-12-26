@@ -221,7 +221,9 @@ async def test_ask_runs_the_tools_as_the_logged_in_user(client, crm, monkeypatch
     assert r.json()["data"] == {"answer": "You have 2 leads: 1 in Pune and 1 in Mumbai.", "used": ["lead_stats"]}
     result = sent[1]["steps"][0]["results"][0]["content"]
     assert '"total": 2' in result and "Secret" not in result  # riya's rows only
-    assert "riya (Salesperson)" in sent[0]["context"]["user"]
+    context = sent[0]["context"]
+    assert "riya (Salesperson)" in context["user"]
+    assert (context["app"], context["assistant"]) == ("Kairos", "Kai") and "CRM" in context["about"]
 
 
 async def test_ask_when_the_assistant_is_not_set_up(client, crm, monkeypatch):
