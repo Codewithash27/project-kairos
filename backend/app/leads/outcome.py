@@ -4,11 +4,12 @@ import uuid
 from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.audit.models import AuditLog
 from app.leads.models import Lead
+from app.pipeline.models import PipelineStage
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -51,3 +52,16 @@ def mark_stage_leads(db: Session, *, project_id: uuid.UUID, key: str, won: bool)
         if since is None:
             since = lead.created_at if lead.enquiry_date is None else lead_day_moment(lead.enquiry_date)
         mark_lead_outcome(lead, won=won, now=min(since, datetime.now(UTC)))
+
+
+def closed_lead_condition() -> ColumnElement[bool]:
+    """SQL: the lead is won or lost. Same rule as is_closed_stage, for lists and counts."""
+    own_stage = select(PipelineStage.id).where(
+        PipelineStage.project_id == Lead.project_id,
+        PipelineStage.key == Lead.status,
+    )
+    closed_stage = own_stage.where(or_(PipelineStage.is_won.is_(True), PipelineStage.is_lost.is_(True)))
+    return or_(
+        closed_stage.exists(),
+        and_(~own_stage.exists(), func.lower(Lead.status).in_(("won", "lost", "unqualified"))),
+    )

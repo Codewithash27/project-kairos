@@ -23,7 +23,7 @@ from app.core.logging import log_event
 from app.lead_fields.service import active_fields_for_project, normalize_extra_values
 from app.leads.history import activity_message, owner_change, owner_ids_in, user_names
 from app.leads.models import Lead, LeadCall
-from app.leads.outcome import IST, lead_day_moment, mark_lead_outcome
+from app.leads.outcome import IST, closed_lead_condition, lead_day_moment, mark_lead_outcome
 from app.leads.schemas import (
     CreateLeadCallRequest,
     CreateLeadRequest,
@@ -43,14 +43,13 @@ from app.organization.models import ACTIVE, Company, Project
 from app.permissions.service import get_permission_keys
 from app.pipeline.service import (
     assert_stage_key,
-    closed_lead_condition,
     entry_stage_key,
     equivalent_stage_key,
     is_closed_stage,
     is_lost_stage,
     is_won_stage,
 )
-from app.team.service import ensure_project_member, project_ids_for_member
+from app.team.service import ensure_project_member, mark_lead_turn, project_ids_for_member
 from app.users.models import User
 
 _PRIORITY_FILTER_VALUES: dict[str, tuple[str, ...]] = {
@@ -515,6 +514,9 @@ def create_lead(
     if owner_id != actor.id and project is not None:
         _ensure_owner_on_project(db, project_id=project.id, owner_id=owner_id, actor=actor)
     now = datetime.now(UTC)
+    if project is not None and (imported or owner_id != actor.id):
+        # Given to them, not typed in by them: they have had their turn.
+        mark_lead_turn(db, project_id=project.id, user_id=owner_id, at=now)
     lead = Lead(
         company_id=company_id,
         project_id=None if project is None else project.id,
@@ -592,6 +594,51 @@ def create_lead(
     db.refresh(lead)
     log_event(logger, "lead_created", actor_id=str(actor.id), lead_id=str(lead.id))
     return lead
+
+
+def record_repeat_enquiry(
+    db: Session,
+    *,
+    actor: User,
+    lead: Lead,
+    asked_on: date,
+    source: str | None,
+    requirement: str | None,
+    ip_address: str | None,
+) -> bool:
+    """A customer who is already a lead asked again: write it down and bring the follow-up to today.
+
+    Only a date later than the last known enquiry counts, so uploading the same file twice changes nothing.
+    """
+    now = datetime.now(UTC)
+    today = now.astimezone(IST).date()
+    known = lead.enquiry_date or lead.created_at.astimezone(IST).date()
+    earlier = db.scalars(
+        select(AuditLog.context).where(
+            AuditLog.action == "lead_enquired_again",
+            AuditLog.target_type == "lead",
+            AuditLog.target_id == lead.id,
+        )
+    ).all()
+    dates = [date.fromisoformat(str(row["date"])) for row in earlier if row and row.get("date")]
+    if not max([known, *dates]) < asked_on <= today:
+        return False
+    record_audit(
+        db,
+        action="lead_enquired_again",
+        actor_id=actor.id,
+        target_type="lead",
+        target_id=lead.id,
+        context={"date": asked_on.isoformat(), "source": source, "requirement": requirement},
+        ip_address=ip_address,
+    )
+    if not is_closed_stage(db, lead.project_id, lead.status) and (
+        lead.next_followup_at is None or lead.next_followup_at > now
+    ):
+        lead.next_followup_at = now
+    lead.updated_at = now
+    db.commit()
+    return True
 
 
 _PLAIN_FIELDS = (

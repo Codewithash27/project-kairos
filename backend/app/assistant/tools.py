@@ -18,9 +18,9 @@ from sqlalchemy import ColumnElement, Select, and_, desc, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.leads.models import Lead, LeadCall
+from app.leads.outcome import closed_lead_condition
 from app.leads.service import lead_scope_conditions
 from app.organization.models import Project
-from app.pipeline.service import closed_lead_condition
 from app.users.models import User
 
 IST = ZoneInfo("Asia/Kolkata")

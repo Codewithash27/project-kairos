@@ -11,7 +11,7 @@ from app.auth.dependencies import client_ip, require_permission
 from app.common.responses import ApiResponse, error_responses
 from app.core.database import get_db
 from app.leads.history import user_names
-from app.leads.import_service import import_leads_from_excel
+from app.leads.import_service import import_leads_from_file
 from app.leads.models import Lead
 from app.leads.schemas import (
     CreateLeadCallRequest,
@@ -201,38 +201,45 @@ def get_assignees(
 @router.post(
     "/import",
     response_model=ApiResponse[ImportLeadsResult],
-    summary="Import leads from Excel",
+    summary="Import leads from Excel or CSV",
     description=(
-        "Uploads an .xlsx file and creates leads for the given project. "
+        "Uploads an .xlsx or .csv file and creates leads for the given project. "
         "Columns are matched by header name to common lead fields and the project's Lead Fields. "
         "Repeated call-summary / follow-up columns are merged into Follow-up notes when that field exists. "
-        "Rows with a mobile that already exists in the company are skipped. "
-        "Leads belong to the caller, or are shared one by one between owner_ids (needs leads.assign)."
+        "Columns with data that match nothing stop the import with UNKNOWN_COLUMNS, "
+        "unless allow_unknown_columns is set. "
+        "Rows with a mobile that already exists in the company are skipped; when their enquiry date is newer, "
+        "the existing lead gets an 'enquired again' note and a follow-up for today. "
+        "Leads belong to the caller, or are shared between owner_ids, longest wait first (needs leads.assign)."
     ),
-    responses=error_responses(401, 403, 422),
+    responses=error_responses(401, 403, 409, 422),
 )
 def post_import_leads(
     request: Request,
     project_id: uuid.UUID = Form(...),
     file: UploadFile = File(...),
     owner_ids: list[uuid.UUID] | None = Form(default=None),
+    allow_unknown_columns: bool = Form(default=False),
     actor: User = Depends(require_permission("leads.create")),
     db: Session = Depends(get_db),
 ) -> ApiResponse[ImportLeadsResult]:
     # A plain function runs in a worker thread, so a long import does not stop everyone else.
     raw = file.file.read()
-    result = import_leads_from_excel(
+    result = import_leads_from_file(
         db,
         actor=actor,
         project_id=project_id,
         file_bytes=raw,
         filename=file.filename or "leads.xlsx",
         owner_ids=owner_ids or [],
+        allow_unknown_columns=allow_unknown_columns,
         ip_address=client_ip(request),
     )
     message = f"Imported {result.created} lead(s)."
     if result.skipped:
         message = f"Imported {result.created} lead(s); skipped {result.skipped}."
+    if result.repeat_enquiries:
+        message += f" {len(result.repeat_enquiries)} customer(s) asked again."
     return ApiResponse(data=result, message=message)
 
 

@@ -248,7 +248,7 @@ async def test_history_shows_every_change_and_the_handover(client):
     await world.as_owner()
     await world.ok("PATCH", f"/leads/{lead['id']}", json={"owner_id": str(world.reps[1])})
     assert (await world.history(lead["id"]))[0] == "Handed over from fix-rep0 to fix-rep1"
-    move = {"project_id": str(world.project), "from_user_id": str(world.reps[1]), "to_user_id": str(world.reps[0])}
+    move = {"project_id": str(world.project), "from_user_id": str(world.reps[1]), "to_user_ids": [str(world.reps[0])]}
     await world.ok("POST", "/team/move-leads", json=move)
     assert (await world.history(lead["id"]))[0] == "Handed over from fix-rep1 to fix-rep0"
 
@@ -365,7 +365,7 @@ async def test_revenue_stays_with_the_person_who_won_it(client):
     lead = await world.lead("9876500001", expected_value="50000")
     await world.ok("PATCH", f"/leads/{lead['id']}", json={"status": "won", "order_amount": "42000"})
     await world.as_owner()
-    move = {"project_id": str(world.project), "from_user_id": str(world.reps[0]), "to_user_id": str(world.reps[1])}
+    move = {"project_id": str(world.project), "from_user_id": str(world.reps[0]), "to_user_ids": [str(world.reps[1])]}
     await world.ok("POST", "/team/move-leads", json=move)
 
     async def revenue() -> dict[str, float]:

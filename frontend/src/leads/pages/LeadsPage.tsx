@@ -89,6 +89,13 @@ const leadCellSx = {
   minWidth: 0,
 } as const
 
+type ImportResult = {
+  created: number
+  skipped: number
+  errors: { row: number; message: string; name?: string | null; mobile?: string | null }[]
+  repeat_enquiries: { row: number; lead_number: string; owner_name: string; is_closed: boolean }[]
+}
+
 type LeadForm = {
   project_id: string
   full_name: string
@@ -189,11 +196,9 @@ export function LeadsPage() {
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importOwnerIds, setImportOwnerIds] = useState<string[]>([])
   const [importing, setImporting] = useState(false)
-  const [importResult, setImportResult] = useState<{
-    created: number
-    skipped: number
-    errors: { row: number; message: string; name?: string | null; mobile?: string | null }[]
-  } | null>(null)
+  const [importResult, setImportResult] = useState<ImportResult | null>(null)
+  const [importError, setImportError] = useState('')
+  const [unknownColumns, setUnknownColumns] = useState<string[]>([])
   const [form, setForm] = useState<LeadForm>(blankForm())
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [projectFields, setProjectFields] = useState<LeadField[]>([])
@@ -292,11 +297,58 @@ export function LeadsPage() {
     [projectFields],
   )
 
+  function clearImportAnswer() {
+    setImportResult(null)
+    setImportError('')
+    setUnknownColumns([])
+  }
+
+  async function runImport(allowUnknownColumns: boolean) {
+    if (!importFile || !importProjectId) return
+    setImporting(true)
+    setError('')
+    setNotice('')
+    clearImportAnswer()
+    try {
+      const body = new FormData()
+      body.append('project_id', importProjectId)
+      body.append('file', importFile)
+      for (const id of importOwnerIds) body.append('owner_ids', id)
+      if (allowUnknownColumns) body.append('allow_unknown_columns', 'true')
+      const result = await api.postForm<ImportResult>('/api/v1/leads/import', body)
+      const { created, errors, repeat_enquiries: repeats } = result.data
+      if (created > 0 || repeats.length > 0) setProjectFilter(importProjectId)
+      if (errors.length === 0 && repeats.length === 0) {
+        setImportOpen(false)
+        setImportFile(null)
+        setNotice(result.message || `Imported ${created} lead(s).`)
+      } else {
+        // Something to read: stay open. The file is done, so Import is off until a new one is chosen.
+        setImportFile(null)
+        setImportResult(result.data)
+      }
+      await load()
+      refreshReminderBadge()
+    } catch (requestError) {
+      if (requestError instanceof ApiError && requestError.code === 'UNKNOWN_COLUMNS') {
+        setUnknownColumns(requestError.details.map((detail) => detail.message))
+      } else {
+        setImportError(
+          requestError instanceof ApiError
+            ? requestError.message
+            : 'Could not import leads. Check the file and try again.',
+        )
+      }
+    } finally {
+      setImporting(false)
+    }
+  }
+
   function closeImportDialog() {
     if (importing) return
     setImportOpen(false)
     setImportFile(null)
-    setImportResult(null)
+    clearImportAnswer()
     if (importInputRef.current) importInputRef.current.value = ''
   }
 
@@ -1042,7 +1094,7 @@ export function LeadsPage() {
                   onClick={() => {
                     setError('')
                     setNotice('')
-                    setImportResult(null)
+                    clearImportAnswer()
                     setImportFile(null)
                     setImportOwnerIds([])
                     if (importInputRef.current) importInputRef.current.value = ''
@@ -1465,13 +1517,16 @@ export function LeadsPage() {
         <DialogContent sx={{ pt: 0.5, pb: 1.5 }}>
           <Stack spacing={1.5} sx={{ pt: 0.5 }}>
             <Typography variant="caption" color="text.secondary">
-              Upload .xlsx — headers match this project&apos;s fields.
+              Excel or CSV, up to 500 rows. The first row holds the column names, with at least Name and Mobile.
             </Typography>
             <TextField
               select
               label="Project"
               value={importProjectId}
-              onChange={(event) => setImportProjectId(event.target.value)}
+              onChange={(event) => {
+                setImportProjectId(event.target.value)
+                clearImportAnswer()
+              }}
               required
               fullWidth
               disabled={importing}
@@ -1490,7 +1545,9 @@ export function LeadsPage() {
                 fullWidth
                 disabled={importing}
                 helperText={
-                  importOwnerIds.length > 1 ? 'Shared one by one between these people.' : 'Choose one or more salespeople.'
+                  importOwnerIds.length > 1
+                    ? 'Shared equally. Whoever has waited longest gets the first one.'
+                    : 'Choose one or more salespeople.'
                 }
                 slotProps={{
                   inputLabel: { shrink: true },
@@ -1499,7 +1556,11 @@ export function LeadsPage() {
                     displayEmpty: true,
                     renderValue: (value) => {
                       const names = assignees.filter((person) => (value as string[]).includes(person.id))
-                      return names.length ? names.map((person) => person.full_name).join(', ') : 'Keep with me'
+                      return (
+                        <Typography component="span" noWrap sx={{ font: 'inherit', minWidth: 0 }}>
+                          {names.length ? names.map((person) => person.full_name).join(', ') : 'Keep with me'}
+                        </Typography>
+                      )
                     },
                   },
                 }}
@@ -1516,12 +1577,14 @@ export function LeadsPage() {
             <input
               ref={importInputRef}
               type="file"
-              accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              accept=".xlsx,.xlsm,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               hidden
               onChange={(event) => {
                 const next = event.target.files?.[0] ?? null
                 setImportFile(next)
-                setImportResult(null)
+                clearImportAnswer()
+                // So the same file can be chosen again after it was corrected.
+                event.target.value = ''
               }}
             />
             <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1530,23 +1593,43 @@ export function LeadsPage() {
                 onClick={() => importInputRef.current?.click()}
                 disabled={importing}
               >
-                Choose Excel file
+                Choose file
               </Button>
               <Typography variant="body2" color="text.secondary" noWrap sx={{ maxWidth: 260 }}>
                 {importFile ? importFile.name : 'No file selected'}
               </Typography>
             </Stack>
+            {importError ? <ErrorAlert message={importError} /> : null}
+            {unknownColumns.length > 0 ? (
+              <Alert severity="warning">
+                This project has no field for: <strong>{unknownColumns.join(', ')}</strong>. Nothing is imported yet.
+                Import anyway to leave this out, or add the field with Manage fields first.
+              </Alert>
+            ) : null}
             {importResult ? (
               <Stack spacing={1}>
-                <Alert severity={importResult.created > 0 ? 'success' : 'warning'}>
+                <Alert severity={importResult.created + importResult.repeat_enquiries.length > 0 ? 'success' : 'warning'}>
                   Imported {importResult.created} lead(s)
                   {importResult.skipped ? `; skipped ${importResult.skipped}` : ''}.
-                  {importResult.errors[0]
-                    ? ` First error — row ${importResult.errors[0].row}${
-                        importResult.errors[0].name ? ` (${importResult.errors[0].name})` : ''
-                      }: ${importResult.errors[0].message}`
-                    : ''}
                 </Alert>
+                {importResult.repeat_enquiries.length > 0 ? (
+                  <Box sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, px: 1.5, py: 1 }}>
+                    <Typography variant="body2" fontWeight={600}>
+                      Asked again
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 0.5 }}>
+                      Written in the history of the lead you already have. Open leads are due for a call now.
+                    </Typography>
+                    <Box sx={{ maxHeight: 140, overflow: 'auto' }}>
+                      {importResult.repeat_enquiries.map((item) => (
+                        <Typography key={item.row} variant="body2" color="text.secondary">
+                          {item.lead_number}, with {item.owner_name}
+                          {item.is_closed ? ' (closed lead)' : ''}
+                        </Typography>
+                      ))}
+                    </Box>
+                  </Box>
+                ) : null}
                 {importResult.errors.length > 0 ? (
                   <Box
                     sx={{
@@ -1578,54 +1661,9 @@ export function LeadsPage() {
           <Button
             variant="contained"
             disabled={importing || !importProjectId || !importFile}
-            onClick={() => {
-              void (async () => {
-                if (!importFile || !importProjectId) return
-                setImporting(true)
-                setError('')
-                setNotice('')
-                try {
-                  const body = new FormData()
-                  body.append('project_id', importProjectId)
-                  body.append('file', importFile)
-                  for (const id of importOwnerIds) body.append('owner_ids', id)
-                  const result = await api.postForm<{
-                    created: number
-                    skipped: number
-                    errors: { row: number; message: string; name?: string | null; mobile?: string | null }[]
-                  }>('/api/v1/leads/import', body)
-                  setImportResult(result.data)
-                  const message =
-                    result.message ||
-                    `Imported ${result.data.created} lead(s)${
-                      result.data.skipped ? `; skipped ${result.data.skipped}` : ''
-                    }.`
-                  // Full success: close dialog + short page toast. Partial: keep dialog open with row errors.
-                  if (result.data.errors.length === 0) {
-                    setImportOpen(false)
-                    setImportFile(null)
-                    setImportResult(null)
-                    if (importInputRef.current) importInputRef.current.value = ''
-                    setProjectFilter(importProjectId)
-                    setNotice(message)
-                  } else if (result.data.created > 0) {
-                    setProjectFilter(importProjectId)
-                  }
-                  await load()
-                  refreshReminderBadge()
-                } catch (requestError) {
-                  setError(
-                    requestError instanceof ApiError
-                      ? requestError.message
-                      : 'Could not import leads. Check the file and try again.',
-                  )
-                } finally {
-                  setImporting(false)
-                }
-              })()
-            }}
+            onClick={() => void runImport(unknownColumns.length > 0)}
           >
-            {importing ? 'Importing…' : 'Import'}
+            {importing ? 'Importing…' : unknownColumns.length > 0 ? 'Import anyway' : 'Import'}
           </Button>
         </DialogActions>
       </Dialog>

@@ -63,7 +63,7 @@ def patch_assignment(
 ) -> ApiResponse[TeamBoardData]:
     board, leads_moved = set_assignment(db, actor, payload, client_ip(request))
     if leads_moved:
-        message = f"Assignment updated. Moved {leads_moved} lead(s) to the assigned salesperson."
+        message = f"Assignment updated. Moved {leads_moved} lead(s) to the salespeople on this project."
     else:
         message = "Assignment updated."
     return ApiResponse(data=board, message=message)

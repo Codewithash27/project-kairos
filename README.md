@@ -12,7 +12,7 @@ Built by **Codewithash27**. Version 2.0 Beta.
 
 **Business owner**
 - See revenue, deals won, average deal size and conversion for any period, by project and by salesperson
-- Import leads from Excel, with a message for every row that could not be read
+- Import leads from Excel or CSV, shared equally between salespeople, with a message for every row that could not be read
 - Move leads on a board and change its stages
 - Choose who works on which project, and move leads from one person to another
 - Add extra fields to a project, such as roof type or budget

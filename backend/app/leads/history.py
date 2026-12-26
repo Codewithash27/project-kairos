@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -76,6 +76,22 @@ def hand_over_leads(
         )
 
 
+def share_leads(
+    db: Session,
+    leads: list[Lead],
+    *,
+    to_owner_ids: list[uuid.UUID],
+    actor_id: uuid.UUID | None,
+    now: datetime,
+    ip_address: str | None,
+) -> None:
+    """Deal leads out one by one, like cards, so nobody gets more than one extra."""
+    for turn, person in enumerate(to_owner_ids):
+        hand_over_leads(
+            db, leads[turn :: len(to_owner_ids)], to_owner_id=person, actor_id=actor_id, now=now, ip_address=ip_address
+        )
+
+
 def owner_ids_in(rows: Iterable[AuditLog]) -> set[uuid.UUID]:
     """Owners named only by id (rows written before names were stored)."""
     found: set[uuid.UUID] = set()
@@ -107,6 +123,14 @@ def _when(value: Any) -> str:
     return f"{local.day} {local.strftime('%b %Y, %I:%M %p')}"
 
 
+def _day(value: Any) -> str:
+    try:
+        day = date.fromisoformat(str(value))
+    except ValueError:
+        return str(value)
+    return f"{day.day} {day.strftime('%b %Y')}"
+
+
 def _changed(value: Any) -> bool:
     return isinstance(value, dict) and value.get("from") != value.get("to")
 
@@ -132,11 +156,16 @@ def activity_message(action: str, context: dict[str, Any] | None, names: dict[uu
         summary = str(ctx.get("summary") or "").strip()
         return f"{outcome}: {summary}" if summary and summary.lower() != outcome.lower() else outcome
     if action == "lead_created":
-        return "Lead imported from Excel" if ctx.get("imported") else "Lead created and assigned"
+        return "Lead imported from a file" if ctx.get("imported") else "Lead created and assigned"
     if action == "lead_deleted":
         return "Lead deleted"
     if action == "lead_restored":
         return "Lead restored"
+    if action == "lead_enquired_again":
+        when = _day(ctx.get("date"))
+        source = f" from {ctx['source']}" if ctx.get("source") else ""
+        wants = f": {ctx['requirement']}" if ctx.get("requirement") else ""
+        return f"Enquired again on {when}{source}{wants}"
     if action != "lead_updated":
         return action.replace("_", " ").capitalize()
 

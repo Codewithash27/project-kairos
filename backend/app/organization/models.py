@@ -77,6 +77,8 @@ class ProjectMember(Base):
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # When this person was last given a new lead here. The longest wait is first in turn.
+    last_lead_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Team(Base):

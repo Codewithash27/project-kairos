@@ -7,10 +7,9 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.elements import ColumnElement
 
 from app.access.rbac import has_permission, is_platform_admin, sees_whole_business
 from app.audit.service import record_audit
@@ -187,19 +186,6 @@ def is_lost_stage(db: Session, project_id: uuid.UUID | None, status: str) -> boo
 def is_won_stage(db: Session, project_id: uuid.UUID | None, status: str) -> bool:
     """True when status is a won/closed-won outcome (no further reminders)."""
     return _stage_outcome(db, project_id, status)[0]
-
-
-def closed_lead_condition() -> ColumnElement[bool]:
-    """SQL: the lead is won or lost. Same rule as is_closed_stage, for lists and counts."""
-    own_stage = select(PipelineStage.id).where(
-        PipelineStage.project_id == Lead.project_id,
-        PipelineStage.key == Lead.status,
-    )
-    closed_stage = own_stage.where(or_(PipelineStage.is_won.is_(True), PipelineStage.is_lost.is_(True)))
-    return or_(
-        closed_stage.exists(),
-        and_(~own_stage.exists(), func.lower(Lead.status).in_(("won", "lost", "unqualified"))),
-    )
 
 
 def equivalent_stage_key(db: Session, project_id: uuid.UUID | None, status: str, *, won: bool, lost: bool) -> str:

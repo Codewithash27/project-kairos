@@ -2,9 +2,9 @@
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, exists, func, not_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -14,8 +14,9 @@ from app.auth.tokens import revoke_all_refresh_tokens
 from app.common.exceptions import AppError, ErrorCode
 from app.core.logging import log_event
 from app.core.security import hash_password
-from app.leads.history import hand_over_leads
-from app.leads.models import Lead
+from app.leads.history import share_leads
+from app.leads.models import Lead, LeadCall
+from app.leads.outcome import closed_lead_condition
 from app.organization.models import ACTIVE, Company, Project, ProjectMember
 from app.roles.models import Role, UserRole
 from app.roles.service import RoleName, get_role_by_name, grantable_keys
@@ -339,25 +340,27 @@ def _transfer_project_leads(
     project_id: uuid.UUID,
     company_id: uuid.UUID,
     from_owner_ids: set[uuid.UUID],
-    to_owner_id: uuid.UUID,
+    to_owner_ids: set[uuid.UUID],
     actor_id: uuid.UUID,
     ip_address: str | None,
 ) -> int:
-    """Reassign project leads from the given owners to to_owner_id. Returns count moved."""
-    owners = from_owner_ids - {to_owner_id}
-    if not owners:
+    """Share the project leads of the given owners between to_owner_ids. Returns count moved."""
+    owners = from_owner_ids - to_owner_ids
+    if not owners or not to_owner_ids:
         return 0
     leads = list(
         db.scalars(
-            select(Lead).where(
+            select(Lead)
+            .where(
                 Lead.project_id == project_id,
                 Lead.company_id == company_id,
                 Lead.owner_id.in_(owners),
                 Lead.is_deleted.is_(False),
             )
+            .order_by(closed_lead_condition(), Lead.created_at.desc(), Lead.id)
         ).all()
     )
-    hand_over_leads(db, leads, to_owner_id=to_owner_id, actor_id=actor_id, now=datetime.now(UTC), ip_address=ip_address)
+    _deal_leads(db, project_id, leads, sorted(to_owner_ids), actor_id=actor_id, ip_address=ip_address)
     return len(leads)
 
 
@@ -370,7 +373,7 @@ def set_assignment(
     """Assign or remove a person on a project.
 
     For business owners managing salespeople: leads follow the handoff.
-    - Assign Demo after Kunal was removed → Kunal's project leads move to Demo.
+    - Assign Demo after Kunal was removed → Kunal's project leads move to Demo, or are shared if others are there.
     - Remove Kunal while Demo is the only remaining salesperson → same transfer.
     Returns (board, leads_moved).
     """
@@ -424,7 +427,8 @@ def set_assignment(
             db.flush()
             remaining = _salesperson_member_ids(db, project.id, project.company_id)
             # Every project lead not held by an assigned salesperson is waiting for one: leads of
-            # people taken off the project, of deleted people, or parked with the owner.
+            # people taken off the project, of deleted people, or parked with the owner. They are
+            # shared between everyone on the project, not all given to the person who just joined.
             holders = set(
                 db.scalars(
                     select(Lead.owner_id)
@@ -442,7 +446,7 @@ def set_assignment(
                 project_id=project.id,
                 company_id=project.company_id,
                 from_owner_ids=orphaned,
-                to_owner_id=target.id,
+                to_owner_ids=remaining,
                 actor_id=actor.id,
                 ip_address=ip_address,
             )
@@ -452,17 +456,16 @@ def set_assignment(
         if managing_sales:
             db.flush()
             remaining = _salesperson_member_ids(db, project.id, project.company_id)
-            if len(remaining) == 1:
-                sole = next(iter(remaining))
-                leads_moved = _transfer_project_leads(
-                    db,
-                    project_id=project.id,
-                    company_id=project.company_id,
-                    from_owner_ids={target.id},
-                    to_owner_id=sole,
-                    actor_id=actor.id,
-                    ip_address=ip_address,
-                )
+            # With nobody left, the leads wait for the next person who joins the project.
+            leads_moved = _transfer_project_leads(
+                db,
+                project_id=project.id,
+                company_id=project.company_id,
+                from_owner_ids={target.id},
+                to_owner_ids=remaining,
+                actor_id=actor.id,
+                ip_address=ip_address,
+            )
     else:
         action = "project_member_unchanged"
     if action != "project_member_unchanged":
@@ -659,6 +662,49 @@ def remove_salesperson(
     return get_team_board(db, actor)
 
 
+def mark_lead_turn(db: Session, *, project_id: uuid.UUID, user_id: uuid.UUID, at: datetime) -> None:
+    db.flush()  # the person may have joined the project a moment ago
+    member = db.get(ProjectMember, (project_id, user_id))
+    if member is not None:
+        member.last_lead_at = at
+
+
+def in_turn(db: Session, project_id: uuid.UUID, user_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+    """The same people, whoever has waited longest for a lead on this project first."""
+    last = dict(
+        db.execute(
+            select(ProjectMember.user_id, ProjectMember.last_lead_at).where(
+                ProjectMember.project_id == project_id, ProjectMember.user_id.in_(user_ids)
+            )
+        ).all()
+    )
+    never = datetime.min.replace(tzinfo=UTC)
+    return sorted(user_ids, key=lambda user_id: last.get(user_id) or never)
+
+
+def _deal_leads(
+    db: Session,
+    project_id: uuid.UUID,
+    leads: list[Lead],
+    receivers: list[uuid.UUID],
+    *,
+    actor_id: uuid.UUID,
+    ip_address: str | None,
+) -> None:
+    """Share leads starting with whoever is next, and remember who got the last one."""
+    now = datetime.now(UTC)
+    order = in_turn(db, project_id, receivers)
+    share_leads(db, leads, to_owner_ids=order, actor_id=actor_id, now=now, ip_address=ip_address)
+    for position in range(max(0, len(leads) - len(order)), len(leads)):
+        # A microsecond apart, so the order in which they got them is kept.
+        mark_lead_turn(
+            db,
+            project_id=project_id,
+            user_id=order[position % len(order)],
+            at=now + timedelta(microseconds=position),
+        )
+
+
 def ensure_project_member(
     db: Session,
     *,
@@ -689,8 +735,9 @@ def move_leads(
 ) -> MoveLeadsResult:
     if not _manages_team(actor) or actor.company_id is None:
         raise _forbidden()
-    if payload.from_user_id == payload.to_user_id:
-        raise _validation("to_user_id", "SAME_PERSON", "Choose a different salesperson.")
+    receivers = list(dict.fromkeys(payload.to_user_ids))
+    if payload.from_user_id in receivers:
+        raise _validation("to_user_ids", "SAME_PERSON", "Choose a different salesperson.")
     project = db.get(Project, payload.project_id)
     if project is None or project.company_id != actor.company_id or project.status != ACTIVE:
         raise _validation("project_id", "UNKNOWN_PROJECT", "Choose a project.")
@@ -709,35 +756,34 @@ def move_leads(
         return user
 
     _require_salesperson(payload.from_user_id, "from_user_id")
-    to_user = _require_salesperson(payload.to_user_id, "to_user_id")
+    for user_id in receivers:
+        _require_salesperson(user_id, "to_user_ids")
 
     # Salespeople only see leads on projects they are assigned to. Moving ownership
     # without membership left Demo with "0 leads" even after a successful move.
-    project_assigned = ensure_project_member(
-        db,
-        project_id=project.id,
-        user_id=to_user.id,
-        assigned_by_id=actor.id,
-    )
+    joined = [
+        user_id
+        for user_id in receivers
+        if ensure_project_member(db, project_id=project.id, user_id=user_id, assigned_by_id=actor.id)
+    ]
+    project_assigned = bool(joined)
 
-    leads = list(
-        db.scalars(
-            select(Lead).where(
-                Lead.project_id == project.id,
-                Lead.owner_id == payload.from_user_id,
-                Lead.company_id == actor.company_id,
-                Lead.is_deleted.is_(False),
-            )
-        ).all()
+    # When only some leads move: open ones first, and of those the ones nobody has called yet.
+    called = exists().where(LeadCall.lead_id == Lead.id, LeadCall.is_imported.is_(False))
+    query = select(Lead).where(
+        Lead.project_id == project.id,
+        Lead.owner_id == payload.from_user_id,
+        Lead.company_id == actor.company_id,
+        Lead.is_deleted.is_(False),
     )
-    hand_over_leads(
-        db,
-        leads,
-        to_owner_id=payload.to_user_id,
-        actor_id=actor.id,
-        now=datetime.now(UTC),
-        ip_address=ip_address,
-    )
+    if payload.which == "open":
+        query = query.where(not_(closed_lead_condition()))
+    query = query.order_by(closed_lead_condition(), called, Lead.created_at.desc(), Lead.id)
+    if payload.limit is not None:
+        query = query.limit(payload.limit)
+    leads = list(db.scalars(query).all())
+    db.flush()
+    _deal_leads(db, project.id, leads, receivers, actor_id=actor.id, ip_address=ip_address)
     record_audit(
         db,
         action="leads_moved",
@@ -746,7 +792,8 @@ def move_leads(
         target_id=project.id,
         context={
             "from_user_id": str(payload.from_user_id),
-            "to_user_id": str(payload.to_user_id),
+            "to_user_ids": [str(user_id) for user_id in receivers],
+            "which": payload.which,
             "moved": len(leads),
             "project_assigned": project_assigned,
         },

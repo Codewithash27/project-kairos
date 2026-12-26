@@ -149,8 +149,9 @@ class MoveLeadsRequest(BaseModel):
 
     project_id: uuid.UUID
     from_user_id: uuid.UUID
-    to_user_id: uuid.UUID
-    which: Literal["all"] = "all"
+    to_user_ids: list[uuid.UUID] = Field(min_length=1, max_length=50)
+    which: Literal["all", "open"] = "all"
+    limit: int | None = Field(default=None, ge=1, le=10_000)
 
 
 class MoveLeadsResult(BaseModel):

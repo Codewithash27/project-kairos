@@ -164,7 +164,7 @@ async def test_owner_assigns_salesperson_adds_rep_and_moves_leads(client):
         json={
             "project_id": project_id,
             "from_user_id": str(rep_id),
-            "to_user_id": str(mate_id),
+            "to_user_ids": [str(mate_id)],
             "which": "all",
         },
         headers=await csrf_headers(client),

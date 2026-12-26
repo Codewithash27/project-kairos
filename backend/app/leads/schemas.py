@@ -245,10 +245,21 @@ class ImportLeadError(BaseModel):
     mobile: str | None = None
 
 
+class ImportRepeatEnquiry(BaseModel):
+    """A customer who is already a lead and has asked again."""
+
+    row: int
+    lead_number: str
+    owner_name: str
+    is_closed: bool
+
+
 class ImportLeadsResult(BaseModel):
     created: int
     skipped: int
     errors: list[ImportLeadError]
+    repeat_enquiries: list[ImportRepeatEnquiry]
+    ignored_columns: list[str]
     headers_seen: list[str]
 
 

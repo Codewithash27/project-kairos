@@ -222,7 +222,7 @@ WRITES = [
         "POST",
         "/api/v1/team/move-leads",
         "json",
-        {"project_id": "{P}", "from_user_id": "{rep}", "to_user_id": "{rep2}"},
+        {"project_id": "{P}", "from_user_id": "{rep}", "to_user_ids": ["{rep2}"]},
     ),
     ("team_own_mobile", "PATCH", "/api/v1/team/mobile", "json", {"mobile": "9876500097"}),
     (

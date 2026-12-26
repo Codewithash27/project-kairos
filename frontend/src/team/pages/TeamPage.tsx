@@ -113,7 +113,10 @@ export function TeamPage() {
   const [editRoleId, setEditRoleId] = useState('')
   const [moveProjectId, setMoveProjectId] = useState('')
   const [fromUserId, setFromUserId] = useState('')
-  const [toUserId, setToUserId] = useState('')
+  const [toUserIds, setToUserIds] = useState<string[]>([])
+  const [moveWhich, setMoveWhich] = useState<'all' | 'open'>('open')
+  const [moveLimit, setMoveLimit] = useState('')
+  const [moveAnswer, setMoveAnswer] = useState<{ ok: boolean; text: string } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<TeamPerson | null>(null)
 
   const load = useCallback(async (selectedCompany?: string) => {
@@ -129,7 +132,7 @@ export function TeamPage() {
       const sales = result.data.mode === 'owner' ? result.data.people.filter((person) => person.works_leads) : []
       setMoveProjectId((current) => current || result.data.projects[0]?.id || '')
       setFromUserId((current) => current || sales[0]?.id || '')
-      setToUserId((current) => current || sales[1]?.id || sales[0]?.id || '')
+      setToUserIds((current) => (current.length > 0 ? current : sales.slice(1, 2).map((person) => person.id)))
     } catch (requestError) {
       setError(requestError instanceof ApiError ? requestError.message : 'Something went wrong. Please try again.')
     } finally {
@@ -309,17 +312,25 @@ export function TeamPage() {
     setSaving(true)
     setError('')
     setNotice('')
+    setMoveAnswer(null)
     try {
       const result = await api.post<{ moved: number }>('/api/v1/team/move-leads', {
         project_id: moveProjectId,
         from_user_id: fromUserId,
-        to_user_id: toUserId,
-        which: 'all',
+        to_user_ids: toUserIds.filter((id) => id !== fromUserId),
+        which: moveWhich,
+        limit: moveLimit ? Number(moveLimit) : null,
       })
-      setNotice(`Moved ${result.data.moved} lead(s).`)
+      setMoveAnswer({
+        ok: result.data.moved > 0,
+        text: result.data.moved > 0 ? `Moved ${result.data.moved} lead(s).` : 'There were no leads to move.',
+      })
       await load(companyId || undefined)
     } catch (requestError) {
-      setError(requestError instanceof ApiError ? requestError.message : 'Could not move leads.')
+      setMoveAnswer({
+        ok: false,
+        text: requestError instanceof ApiError ? requestError.message : 'Could not move leads.',
+      })
     } finally {
       setSaving(false)
     }
@@ -570,20 +581,73 @@ export function TeamPage() {
                 </MenuItem>
               ))}
             </TextField>
-            <TextField select label="To" value={toUserId} onChange={(event) => setToUserId(event.target.value)} fullWidth>
-              {leadWorkers.map((person) => (
-                <MenuItem key={person.id} value={person.id}>
-                  {person.full_name}
-                </MenuItem>
-              ))}
+            <TextField
+              select
+              label="To"
+              value={toUserIds.filter((id) => id !== fromUserId)}
+              onChange={(event) => setToUserIds(event.target.value as unknown as string[])}
+              slotProps={{
+                select: {
+                  multiple: true,
+                  renderValue: (value) => (
+                    <Typography component="span" noWrap sx={{ font: 'inherit', minWidth: 0 }}>
+                      {leadWorkers
+                        .filter((person) => (value as string[]).includes(person.id))
+                        .map((person) => person.full_name)
+                        .join(', ')}
+                    </Typography>
+                  ),
+                },
+              }}
+              fullWidth
+            >
+              {leadWorkers
+                .filter((person) => person.id !== fromUserId)
+                .map((person) => (
+                  <MenuItem key={person.id} value={person.id}>
+                    <Checkbox size="small" checked={toUserIds.includes(person.id)} sx={{ p: 0.5, mr: 0.5 }} />
+                    {person.full_name}
+                  </MenuItem>
+                ))}
             </TextField>
-            <TextField select label="Which leads" value="all" fullWidth disabled>
-              <MenuItem value="all">All leads</MenuItem>
+            <TextField
+              select
+              label="Which leads"
+              value={moveWhich}
+              onChange={(event) => setMoveWhich(event.target.value as 'all' | 'open')}
+              fullWidth
+            >
+              <MenuItem value="open">Open leads</MenuItem>
+              <MenuItem value="all">All, with won and lost</MenuItem>
             </TextField>
-            <Button type="submit" variant="contained" disabled={saving} sx={{ flexShrink: 0 }}>
+            <TextField
+              label="How many"
+              value={moveLimit}
+              onChange={(event) => setMoveLimit(event.target.value.replace(/\D/g, '').slice(0, 4))}
+              placeholder="All"
+              slotProps={{ inputLabel: { shrink: true }, htmlInput: { inputMode: 'numeric' } }}
+              fullWidth
+            />
+            <Button
+              type="submit"
+              variant="contained"
+              disabled={
+                saving ||
+                !moveProjectId ||
+                !fromUserId ||
+                toUserIds.every((id) => id === fromUserId) ||
+                moveLimit === '0'
+              }
+              sx={{ flexShrink: 0 }}
+            >
               Move leads
             </Button>
           </Stack>
+          {moveAnswer ? (
+            <Typography role="status" variant="body2" color={moveAnswer.ok ? 'success.main' : 'warning.main'} sx={{ mt: 1.5 }}>
+              {moveAnswer.text}
+            </Typography>
+          ) : null}
         </Box>
       ) : null}
 
