@@ -25,6 +25,8 @@ COMMON_ALIASES: dict[str, str] = {
     "full name": "full_name",
     "phone": "mobile",
     "phone number": "mobile",
+    "phone no": "mobile",
+    "contact number": "mobile",
     "mobile": "mobile",
     "mobile number": "mobile",
     "mobile no": "mobile",
@@ -110,9 +112,7 @@ _HINTS: dict[str, tuple[str, ...]] = {
     "lead name": ("full_name",),
     "student name": ("full_name",),
     "contact name": ("full_name",),
-    "phone no": ("mobile", "alternate_mobile"),
     "contact": ("mobile", "full_name"),
-    "contact number": ("mobile", "alternate_mobile"),
     "whatsapp": ("mobile", "alternate_mobile"),
     "whatsapp no": ("mobile", "alternate_mobile"),
     "whatsapp number": ("mobile", "alternate_mobile"),
@@ -133,6 +133,9 @@ _HINTS: dict[str, tuple[str, ...]] = {
     "product": ("requirement",),
     "service": ("requirement",),
     "interested in": ("requirement",),
+    "looking for": ("requirement",),
+    "came from": ("lead_source",),
+    "heard from": ("lead_source",),
     "campaign": ("lead_source",),
     "reference": ("reference_name",),
     "referred by": ("reference_name",),
@@ -369,7 +372,11 @@ def _target_by_content(values: list[object], free: set[str]) -> str | None:
 
 def _holds(target: str, values: list[object]) -> bool:
     """Would the values survive in that field? A wrong suggestion is worse than none."""
-    if target in {"mobile", "alternate_mobile"}:
+    if target == "mobile":
+        # A few wrong numbers are normal. Those rows are listed, the others must not be lost.
+        good = sum(1 for value in values if len(cell_phone(value) or "") in range(10, 14))
+        return good * 2 >= len(values)
+    if target == "alternate_mobile":
         return all(len(cell_phone(value) or "") in range(10, 14) for value in values)
     if target == "email":
         return all(_EMAIL.fullmatch(cell_text(value) or "") for value in values)
@@ -403,7 +410,8 @@ def suggest_columns(
 ) -> list[ImportColumn]:
     free = {target.key for target in free_targets(plan, fields)}
     columns: list[ImportColumn] = []
-    for index in plan.unknown:
+    # WhatsApp is the mobile number only when no other column is.
+    for index in sorted(plan.unknown, key=lambda at: (norm_header(plan.names[at]).startswith("whatsapp"), at)):
         name = plan.names[index]
         values = column_values(rows, plan, index)
         types = _fitting_types(values)
@@ -432,4 +440,4 @@ def suggest_columns(
                 ),
             )
         )
-    return columns
+    return sorted(columns, key=lambda column: column.index)

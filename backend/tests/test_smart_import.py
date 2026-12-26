@@ -104,8 +104,7 @@ async def test_other_names_and_spelling_mistakes_are_matched(client):
     check = await _check(world, text)
     assert _suggested(check) == {
         "Customer Name": ("use", "full_name"),
-        "WhatsApp No": ("use", "mobile"),
-        "Phone No": ("use", "alternate_mobile"),
+        "WhatsApp No": ("use", "alternate_mobile"),
         "Requirment": ("use", "requirement"),
         "E mail": ("use", "email"),
         "Date": ("use", "enquiry_date"),
@@ -113,7 +112,7 @@ async def test_other_names_and_spelling_mistakes_are_matched(client):
     }
     assert (await _import(world, text, _accept(check)))["created"] == 1
     lead = _saved()[0]["Meera Joshi"]
-    assert (lead.mobile[-10:], lead.alternate_mobile, lead.email) == ("9876500001", "9876500002", "meera@example.com")
+    assert (lead.mobile[-10:], lead.alternate_mobile, lead.email) == ("9876500002", "9876500001", "meera@example.com")
     assert (lead.requirement, str(lead.enquiry_date)) == ("Two rooms", "2026-12-24")
     assert "Comments: Call after 6" in lead.call_summary
 
@@ -177,3 +176,29 @@ async def test_check_is_closed_to_other_businesses(client):
     _add_member("smart-stranger@example.com", "BUSINESS_OWNER", _add_company("Other Co"))
     await login(client, email="smart-stranger@example.com")
     assert (await _post(world, "/leads/import/check", "Name,Mobile\nA B,9876500001\n")).status_code == 422
+
+
+async def test_one_wrong_number_does_not_hide_the_mobile_column(client):
+    world = World(client)
+    await world.as_owner()
+    text = (
+        "Client Name,WhatsApp,Cell,Looking For,Came From\n"
+        "Meera,9876500011,9876500001,2 BHK,Instagram\nRavi,,9876500002,,Google\nWrong,,12345,,\n"
+    )
+    check = await _check(world, text)
+    assert _suggested(check) == {
+        "Client Name": ("use", "full_name"),
+        "WhatsApp": ("use", "alternate_mobile"),
+        "Cell": ("use", "mobile"),
+        "Looking For": ("use", "requirement"),
+        "Came From": ("use", "lead_source"),
+    }
+    result = await _import(world, text, _accept(check))
+    assert (result["created"], [error["row"] for error in result["errors"]]) == (2, [4])
+
+
+async def test_phone_no_is_known_without_asking(client):
+    world = World(client)
+    await world.as_owner()
+    check = await _check(world, "Name,Phone No\nMeera,9876500001\nWrong,12\n")
+    assert (check["matched"], check["columns"]) == (["Name", "Phone No"], [])
