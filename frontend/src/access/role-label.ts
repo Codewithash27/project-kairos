@@ -1,0 +1,10 @@
+const ROLE_KEYS: Record<string, string> = {
+  SUPER_ADMIN: 'access:roleSuperAdmin',
+  BUSINESS_OWNER: 'access:roleBusinessOwner',
+  SALESPERSON: 'access:roleSalesperson',
+}
+
+export function roleLabel(role: string, translate: (key: string) => string) {
+  const key = ROLE_KEYS[role]
+  return key ? translate(key) : role
+}
