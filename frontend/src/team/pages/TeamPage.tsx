@@ -1,3 +1,4 @@
+import BeachAccessOutlinedIcon from '@mui/icons-material/BeachAccessOutlined'
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined'
 import {
   Box,
@@ -17,6 +18,7 @@ import {
   TableHead,
   TableRow,
   TextField,
+  Tooltip,
   Typography,
   useMediaQuery,
 } from '@mui/material'
@@ -32,6 +34,7 @@ import { ApiError } from '../../services/api/errors'
 import { api } from '../../services/api/client'
 import { useAuth } from '../../store/auth-context'
 import { PageTitle } from '../../components/common/ui'
+import { LeaveDialog } from '../components/LeaveDialog'
 
 interface TeamProject {
   id: string
@@ -51,6 +54,7 @@ interface TeamPerson {
   company_name: string | null
   role_id: string | null
   works_leads: boolean
+  away_until: string | null
 }
 
 interface TeamRoleOption {
@@ -67,6 +71,7 @@ interface TeamBoard {
   assignments: { project_id: string; user_id: string }[]
   lead_counts: { project_id: string; user_id: string; count: number }[]
   viewer: TeamPerson
+  late_call_hours: number | null
   roles: TeamRoleOption[]
 }
 
@@ -76,6 +81,12 @@ function roleName(name: string) {
   if (name === 'BUSINESS_OWNER') return 'Business Owner'
   return name.charAt(0) + name.slice(1).toLowerCase()
 }
+
+function dayName(iso: string) {
+  return new Date(`${iso}T00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+}
+
+const LATE_HOURS = [1, 2, 4, 8]
 
 function assignmentKey(projectId: string, userId: string) {
   return `${projectId}:${userId}`
@@ -117,6 +128,8 @@ export function TeamPage() {
   const [moveWhich, setMoveWhich] = useState<'all' | 'open'>('open')
   const [moveLimit, setMoveLimit] = useState('')
   const [moveAnswer, setMoveAnswer] = useState<{ ok: boolean; text: string } | null>(null)
+  const [leaveTarget, setLeaveTarget] = useState<TeamPerson | null>(null)
+  const [leaveError, setLeaveError] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<TeamPerson | null>(null)
 
   const load = useCallback(async (selectedCompany?: string) => {
@@ -284,6 +297,41 @@ export function TeamPage() {
       setNotice('Person updated.')
     } catch (requestError) {
       setError(requestError instanceof ApiError ? requestError.message : 'Could not update this person.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function saveLeave(awayUntil: string | null) {
+    if (!leaveTarget) return
+    setSaving(true)
+    setLeaveError('')
+    setNotice('')
+    try {
+      const path = `/api/v1/team/salespeople/${leaveTarget.id}/leave`
+      const result = await api.put<TeamBoard>(path, { away_until: awayUntil })
+      setBoard(result.data)
+      setLeaveTarget(null)
+      setNotice(
+        awayUntil
+          ? `${leaveTarget.full_name} gets no new leads until ${dayName(awayUntil)} is over.`
+          : `${leaveTarget.full_name} gets new leads again.`,
+      )
+    } catch (requestError) {
+      setLeaveError(requestError instanceof ApiError ? requestError.message : 'Could not save the leave.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function saveLateHours(hours: number | null) {
+    setSaving(true)
+    setError('')
+    setNotice('')
+    try {
+      setBoard((await api.put<TeamBoard>('/api/v1/team/late-calls', { hours })).data)
+    } catch (requestError) {
+      setError(requestError instanceof ApiError ? requestError.message : 'Could not save. Please try again.')
     } finally {
       setSaving(false)
     }
@@ -474,9 +522,32 @@ export function TeamPage() {
                             {person.mobile}
                           </Typography>
                         ) : null}
+                        {person.away_until ? (
+                          <Typography variant="caption" color="warning.main" display="block">
+                            On leave until {dayName(person.away_until)}
+                          </Typography>
+                        ) : null}
                       </Box>
                       {!isPlatform ? (
                         <Stack direction="row" spacing={0.5}>
+                          {person.works_leads ? (
+                            <Tooltip title="Leave">
+                              <span>
+                                <IconButton
+                                  size="small"
+                                  aria-label={`Leave for ${person.full_name}`}
+                                  disabled={saving}
+                                  color={person.away_until ? 'warning' : 'default'}
+                                  onClick={() => {
+                                    setLeaveError('')
+                                    setLeaveTarget(person)
+                                  }}
+                                >
+                                  <BeachAccessOutlinedIcon fontSize="small" />
+                                </IconButton>
+                              </span>
+                            </Tooltip>
+                          ) : null}
                           <IconButton
                             size="small"
                             aria-label={`Edit ${person.full_name}`}
@@ -538,6 +609,43 @@ export function TeamPage() {
           </Box>
         ) : null}
       </Box>
+
+      {!isPlatform && leadWorkers.length > 0 ? (
+        <Stack
+          direction={{ xs: 'column', sm: 'row' }}
+          spacing={2}
+          sx={{
+            alignItems: { sm: 'center' },
+            border: '1px solid',
+            borderColor: 'divider',
+            borderRadius: 1,
+            bgcolor: 'var(--c-raise)',
+            p: 2,
+          }}
+        >
+          <Box sx={{ flex: 1 }}>
+            <Typography fontWeight={600}>New leads nobody has called</Typography>
+            <Typography variant="body2" color="text.secondary">
+              You get a notification. Only 9 AM to 7 PM counts.
+            </Typography>
+          </Box>
+          <TextField
+            select
+            label="Tell me after"
+            value={board.late_call_hours ?? 0}
+            disabled={saving}
+            onChange={(event) => void saveLateHours(Number(event.target.value) || null)}
+            sx={{ width: { xs: '100%', sm: 200 } }}
+          >
+            {LATE_HOURS.map((hours) => (
+              <MenuItem key={hours} value={hours}>
+                {hours === 1 ? '1 hour' : `${hours} hours`}
+              </MenuItem>
+            ))}
+            <MenuItem value={0}>Never</MenuItem>
+          </TextField>
+        </Stack>
+      ) : null}
 
       {!isPlatform && board.projects.length > 0 && leadWorkers.length > 0 ? (
         <Box
@@ -831,6 +939,16 @@ export function TeamPage() {
           </DialogActions>
         </Box>
       </Dialog>
+
+      {leaveTarget ? (
+        <LeaveDialog
+          person={leaveTarget}
+          saving={saving}
+          error={leaveError}
+          onClose={() => setLeaveTarget(null)}
+          onSave={(awayUntil) => void saveLeave(awayUntil)}
+        />
+      ) : null}
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

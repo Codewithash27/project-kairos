@@ -2,105 +2,75 @@
 
 from __future__ import annotations
 
-import csv
-import io
+import json
 import logging
 import re
 import uuid
-from collections.abc import Iterator
+from collections import Counter
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
-from openpyxl import load_workbook
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.access.rbac import users_with_permission
+from app.access.rbac import has_permission, users_with_permission
 from app.common.exceptions import AppError, ErrorCode
 from app.common.mobile import normalize_lead_mobile
-from app.lead_fields.models import LeadField
-from app.lead_fields.service import active_fields_for_project
+from app.lead_fields.models import OPTION_TYPES, LeadField
+from app.lead_fields.schemas import CreateLeadFieldRequest
+from app.lead_fields.service import accessible_project, active_fields_for_project, create_field
+from app.leads.history import user_names
+from app.leads.import_columns import (
+    NOTES,
+    TARGET_LABELS,
+    ColumnPlan,
+    column_letter,
+    column_values,
+    distinct_values,
+    free_targets,
+    notes_field_key,
+    plan_columns,
+    suggest_columns,
+)
+from app.leads.import_files import (
+    MAX_ROWS,
+    cell_phone,
+    cell_text,
+    file_error,
+    parse_datetime,
+    parse_decimal,
+    read_rows,
+    shortened_number,
+)
 from app.leads.models import Lead
 from app.leads.outcome import IST
 from app.leads.schemas import (
     CreateLeadRequest,
+    ImportCheck,
+    ImportColumnChoice,
+    ImportFieldTarget,
     ImportLeadError,
     ImportLeadsResult,
+    ImportPreview,
+    ImportPreviewRow,
     ImportRepeatEnquiry,
     LeadPriority,
     normalize_priority,
     normalize_status,
 )
 from app.leads.service import ASSIGN_PERMISSION, create_lead, record_repeat_enquiry
+from app.notifications.service import NEW_LEAD, notify
 from app.organization.models import Project
 from app.permissions.service import get_permission_keys
 from app.pipeline.service import assert_stage_key, entry_stage_key, is_closed_stage
-from app.team.service import in_turn
+from app.team.service import available_salespeople, in_turn
 from app.users.models import User
 
 logger = logging.getLogger("app.leads.import")
 
-_MAX_BYTES = 5 * 1024 * 1024
-_MAX_ROWS = 500
-
-_COMMON_ALIASES: dict[str, str] = {
-    "name": "full_name",
-    "contact person": "full_name",
-    "full name": "full_name",
-    "phone": "mobile",
-    "phone number": "mobile",
-    "mobile": "mobile",
-    "mobile number": "mobile",
-    "mobile no": "mobile",
-    "mobile no.": "mobile",
-    "contact no": "mobile",
-    "contact no.": "mobile",
-    "email": "email",
-    "email id": "email",
-    "city": "city",
-    "location": "city",
-    "company": "company_name",
-    "company name": "company_name",
-    "school name": "company_name",
-    "requirement": "requirement",
-    "requirement type": "requirement",
-    "requirement details": "requirement",
-    "lead source": "lead_source",
-    "source": "lead_source",
-    "amount": "expected_value",
-    "expected value": "expected_value",
-    "order amount": "order_amount",
-    "order value": "order_amount",
-    "priority": "priority",
-    "warm": "priority",
-    "prority": "priority",
-    "lead status": "status",
-    "status": "status",
-    "converted": "status",
-    "enquiry date": "enquiry_date",
-    "enquiry": "enquiry_date",
-    "created time": "enquiry_date",
-    "call summary": "call_summary",
-    "next follow-up": "next_followup_at",
-    "next follow up": "next_followup_at",
-    "follow-up date": "next_followup_at",
-    "follow up date": "next_followup_at",
-}
-
-_NOTE_ALIASES = frozenset(
-    {
-        "follow-up",
-        "follow up",
-        "follow-up notes",
-        "follow up notes",
-        "followup comments",
-        "followup comments ",
-        "discussion summary",
-        "remarks",
-    }
-)
+PREVIEW_ROWS = 5
 
 _STATUS_ALIASES = {
     "followup": "in_progress",
@@ -117,9 +87,6 @@ _STATUS_ALIASES = {
     "cold": "nurture",
 }
 
-# Row counters and ids of other systems: left out without asking.
-_ROW_IDS = frozenset({"id", "lead id", "sr.no", "sr no", "s.no", "s no"})
-
 _PRIORITY_ALIASES = {
     "hot": "high",
     "warm": "medium",
@@ -130,131 +97,8 @@ _PRIORITY_ALIASES = {
 }
 
 
-def _norm_header(value: object) -> str:
-    if value is None:
-        return ""
-    text = " ".join(str(value).replace("_", " ").strip().lower().split())
-    return text.rstrip(".")
-
-
-def _is_note_header(header: str) -> bool:
-    if not header:
-        return False
-    if header.startswith("next follow"):
-        return False
-    if header in _NOTE_ALIASES:
-        return True
-    if header.startswith("followup comment") or header.startswith("follow-up comment"):
-        return True
-    if header.startswith("discussion summary"):
-        return True
-    return False
-
-
-def _cell_text(value: object) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return "Yes" if value else "No"
-    if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%d %H:%M")
-    if isinstance(value, date):
-        return value.isoformat()
-    if isinstance(value, float):
-        if value.is_integer():
-            return str(int(value))
-        return str(value).rstrip("0").rstrip(".")
-    if isinstance(value, int):
-        return str(value)
-    text = str(value).strip()
-    return text or None
-
-
-def _cell_phone(value: object) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, float):
-        if abs(value - round(value)) < 1e-9:
-            return str(int(round(value)))
-        text = _cell_text(value)
-        return None if text is None else "".join(ch for ch in text if ch.isdigit()) or None
-    if isinstance(value, int):
-        return str(value)
-    text = _cell_text(value)
-    if text is None:
-        return None
-    digits = "".join(ch for ch in text if ch.isdigit())
-    return digits or None
-
-
-def _shortened_number(value: object) -> bool:
-    """Excel saves a long number to CSV as 9.87654E+09, and the last digits are gone."""
-    return isinstance(value, str) and re.fullmatch(r"\s*\d(\.\d+)?E\+?\d+\s*", value, re.I) is not None
-
-
-def _parse_decimal(value: object) -> Decimal | None:
-    text = _cell_text(value)
-    if text is None:
-        return None
-    cleaned = text.replace(",", "").replace("₹", "").replace("Rs", "").replace("rs", "").strip()
-    try:
-        amount = Decimal(cleaned)
-    except InvalidOperation:
-        return None
-    if amount < 0:
-        return None
-    return amount
-
-
-def _parse_datetime(value: object) -> datetime | None:
-    """Dates in the sheet are Indian time. Excel does not store a time zone."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=IST)
-    if isinstance(value, date):
-        return datetime(value.year, value.month, value.day, 0, 0, tzinfo=IST)
-    text = _cell_text(value)
-    if text is None:
-        return None
-    # 2026-12-24T18:30:00+05:30, as lead forms and ad tools write it.
-    if re.match(r"^\d{4}-\d{2}-\d{2}T", text):
-        try:
-            moment = datetime.fromisoformat(re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text.replace("Z", "+00:00")))
-        except ValueError:
-            return None
-        return moment.astimezone(IST) if moment.tzinfo else moment.replace(tzinfo=IST)
-    for fmt in (
-        "%Y-%m-%d",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%d/%m/%Y",
-        "%d/%m/%y",
-        "%d-%m-%Y",
-        "%d-%m-%y",
-        "%d/%m/%Y %H:%M",
-        "%d/%m/%Y %I:%M %p",
-        "%d/%m/%Y - %I:%M %p",
-        "%d/%m/%Y - %H:%M",
-    ):
-        try:
-            return datetime.strptime(text, fmt).replace(tzinfo=IST)
-        except ValueError:
-            continue
-    match = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})", text)
-    if match:
-        day, month, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
-        if year < 100:
-            year += 2000
-        try:
-            return datetime(year, month, day, 0, 0, tzinfo=IST)
-        except ValueError:
-            return None
-    return None
-
-
 def _map_priority(raw: object) -> LeadPriority:
-    text = (_cell_text(raw) or "").strip().lower()
+    text = (cell_text(raw) or "").strip().lower()
     mapped = _PRIORITY_ALIASES.get(text)
     if mapped in ("low", "medium", "high"):
         return mapped  # type: ignore[return-value]
@@ -262,56 +106,12 @@ def _map_priority(raw: object) -> LeadPriority:
 
 
 def _map_status_raw(raw: object) -> str | None:
-    text = (_cell_text(raw) or "").strip().lower()
+    text = (cell_text(raw) or "").strip().lower()
     if not text:
         return None
     if text in _STATUS_ALIASES:
         return _STATUS_ALIASES[text]
     return normalize_status(text)
-
-
-def _notes_field_key(fields: list[LeadField]) -> str | None:
-    by_label = {_norm_header(field.label): field.key for field in fields}
-    for label in ("follow-up notes", "follow up notes", "call summary", "remarks"):
-        if label in by_label:
-            return by_label[label]
-    for key in ("follow_up_notes", "followup_notes", "call_summary", "remarks"):
-        if any(field.key == key for field in fields):
-            return key
-    return None
-
-
-def _extra_key_for_header(header: str, fields: list[LeadField]) -> str | None:
-    if not header or header in _COMMON_ALIASES or _is_note_header(header):
-        return None
-    # Skip identifiers / unused
-    if header in _ROW_IDS:
-        return None
-    by_label = {_norm_header(field.label): field.key for field in fields}
-    if header in by_label:
-        return by_label[header]
-    # common column names
-    soft = {
-        "qty": "quantity",
-        "quantity": "quantity",
-        "product": "product",
-        "payment": "payment",
-        "call time": "call time",
-        "enquiry received": "enquiry date",
-        "enquiry date": "enquiry date",
-        "order status": "order status",
-        "ordering information": "ordering information",
-        "interested product": "interested product",
-    }
-    target_label = soft.get(header, header)
-    if target_label in by_label:
-        return by_label[target_label]
-    # match by key slug-ish
-    slug = header.replace(" ", "_").replace("-", "_")
-    for field in fields:
-        if field.key == slug:
-            return field.key
-    return None
 
 
 def _followup_time(value: datetime | None) -> datetime:
@@ -339,48 +139,6 @@ def _known_leads(db: Session, company_id: uuid.UUID) -> dict[str, uuid.UUID]:
     return known
 
 
-def _file_error(code: str, message: str) -> AppError:
-    return AppError(
-        ErrorCode.VALIDATION_ERROR, message, 422, details=[{"field": "file", "code": code, "message": message}]
-    )
-
-
-def _csv_rows(file_bytes: bytes) -> Iterator[tuple[object, ...]]:
-    text = None
-    # utf-16: lead exports of ad tools. cp1252: "CSV" saved by Excel on Windows.
-    encodings = ("utf-16",) if file_bytes[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "cp1252")
-    for encoding in encodings:
-        try:
-            text = file_bytes.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None or "\x00" in text:
-        raise _file_error("INVALID_FILE", "Could not read that CSV file. Save it as CSV UTF-8 and try again.")
-    first_line = text.lstrip().split("\n", 1)[0]
-    delimiter = max(",;\t", key=first_line.count)
-    try:
-        for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
-            yield tuple(cell if cell.strip() else None for cell in row)
-    except csv.Error:
-        raise _file_error("INVALID_FILE", "Could not read that CSV file. Save it as CSV UTF-8 and try again.") from None
-
-
-def _excel_rows(file_bytes: bytes) -> Iterator[tuple[object, ...]]:
-    try:
-        workbook = load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
-    except Exception as exc:  # noqa: BLE001
-        raise _file_error("INVALID_FILE", "Could not read that Excel file.") from exc
-    try:
-        yield from workbook[workbook.sheetnames[0]].iter_rows(values_only=True)
-    finally:
-        workbook.close()
-
-
-def _is_blank(cell: object) -> bool:
-    return cell is None or str(cell).strip() == ""
-
-
 def _import_owners(db: Session, actor: User, company_id: uuid.UUID, owner_ids: list[uuid.UUID]) -> list[uuid.UUID]:
     """The people who share the new leads, one each in turn. Empty means the person uploading."""
     chosen = list(dict.fromkeys(owner_ids))
@@ -401,6 +159,109 @@ def _import_owners(db: Session, actor: User, company_id: uuid.UUID, owner_ids: l
     return chosen
 
 
+def _match_options(definition: LeadField, text: str) -> str | list[str]:
+    """Same option, other capital letters. Several options of a multi-select stand in one cell."""
+    options = {str(option).casefold(): str(option) for option in definition.options or []}
+    if definition.field_type == "multi" and text.casefold() not in options:
+        parts = [part.strip() for part in re.split(r"[,;|]", text) if part.strip()]
+        return [options.get(part.casefold(), part) for part in parts]
+    return options.get(text.casefold(), text)
+
+
+def parse_choices(raw: str | None) -> list[ImportColumnChoice]:
+    if not raw:
+        return []
+    try:
+        return TypeAdapter(list[ImportColumnChoice]).validate_python(json.loads(raw))
+    except (ValueError, ValidationError):
+        raise _choice_error("INVALID", "Choose what to do with every column.") from None
+
+
+def _choice_error(code: str, message: str) -> AppError:
+    return AppError(
+        ErrorCode.VALIDATION_ERROR, message, 422, details=[{"field": "columns", "code": code, "message": message}]
+    )
+
+
+def _apply_choices(
+    db: Session,
+    actor: User,
+    project_id: uuid.UUID,
+    rows: list[tuple[int, tuple[object, ...]]],
+    plan: ColumnPlan,
+    fields: list[LeadField],
+    choices: list[ImportColumnChoice],
+    ip_address: str | None,
+) -> list[str]:
+    """Fill the plan with what the person chose, add the new fields, and return the columns left out."""
+    chosen = {choice.index: choice for choice in choices}
+    open_columns = [index for index in plan.unknown if index not in chosen]
+    if open_columns:
+        names = [plan.names[index] or f"Column {column_letter(index)}" for index in open_columns]
+        raise AppError(
+            ErrorCode.UNKNOWN_COLUMNS,
+            f"This project has no field for: {', '.join(names)}.",
+            409,
+            details=[{"field": "columns", "code": "UNKNOWN_COLUMN", "message": name} for name in names],
+        )
+    left_out: list[str] = []
+    free = {target.key for target in free_targets(plan, fields)}
+    new_columns: list[tuple[int, CreateLeadFieldRequest]] = []
+    for index in plan.unknown:
+        choice = chosen[index]
+        name = plan.names[index] or f"Column {column_letter(index)}"
+        if choice.action == "skip":
+            left_out.append(name)
+        elif choice.action == "use" and choice.target == NOTES:
+            plan.notes.append(index)
+        elif choice.action == "use":
+            if choice.target not in free:
+                raise _choice_error("TAKEN", f"Choose another place for {name}. That one is already filled.")
+            free.discard(choice.target)
+            if choice.target.startswith("field:"):
+                plan.extra[index] = choice.target.removeprefix("field:")
+            else:
+                plan.common[index] = choice.target
+        else:
+            values = column_values(rows, plan, index)
+            options = distinct_values(values) if choice.field_type in OPTION_TYPES else None
+            try:
+                payload = CreateLeadFieldRequest(
+                    project_id=project_id, label=choice.label or "", field_type=choice.field_type, options=options
+                )
+            except ValidationError:
+                raise _choice_error("LABEL", f"Give the new field for {name} a name of 2 to 40 letters.") from None
+            new_columns.append((index, payload))
+    missing = [label for key, label in (("full_name", "Name"), ("mobile", "Mobile")) if key not in plan.common.values()]
+    if missing:
+        raise file_error("MISSING_COLUMN", f"Which column is the {' and the '.join(missing)}? Every lead needs both.")
+    # All of them or none: the last one saves.
+    for index, payload in new_columns:
+        plan.extra[index] = create_field(db, actor, payload, ip_address, commit=False).key
+    if new_columns:
+        db.commit()
+    return left_out
+
+
+def check_import_file(
+    db: Session, *, actor: User, project_id: uuid.UUID, file_bytes: bytes, filename: str
+) -> ImportCheck:
+    """Look at a file without saving anything: what is known, and a suggestion for the rest."""
+    accessible_project(db, actor, project_id, manage=False)
+    rows = read_rows(file_bytes, filename)
+    fields = active_fields_for_project(db, project_id)
+    plan = plan_columns(rows, fields)
+    can_add = has_permission(actor, "lead_fields.manage")
+    return ImportCheck(
+        rows=min(len(rows) - plan.header_at - 1, MAX_ROWS),
+        is_cut=len(rows) - plan.header_at - 1 > MAX_ROWS,
+        matched=[plan.names[index] for index in sorted({**plan.common, **plan.extra} | dict.fromkeys(plan.notes))],
+        columns=suggest_columns(rows, plan, fields, can_add_fields=can_add),
+        targets=[*free_targets(plan, fields), ImportFieldTarget(key=NOTES, label="Call notes", is_required=False)],
+        can_add_fields=can_add,
+    )
+
+
 def import_leads_from_file(
     db: Session,
     *,
@@ -410,70 +271,143 @@ def import_leads_from_file(
     filename: str,
     ip_address: str | None,
     owner_ids: list[uuid.UUID] | None = None,
-    allow_unknown_columns: bool = False,
+    share_in_turn: bool = False,
+    choices: list[ImportColumnChoice] | None = None,
 ) -> ImportLeadsResult:
+    result, _saved = _import_rows(
+        db,
+        actor=actor,
+        project_id=project_id,
+        file_bytes=file_bytes,
+        filename=filename,
+        ip_address=ip_address,
+        owner_ids=owner_ids or [],
+        share_in_turn=share_in_turn,
+        choices=choices or [],
+    )
+    return result
+
+
+def preview_import(
+    db: Session,
+    *,
+    actor: User,
+    project_id: uuid.UUID,
+    file_bytes: bytes,
+    filename: str,
+    owner_ids: list[uuid.UUID],
+    share_in_turn: bool,
+    choices: list[ImportColumnChoice],
+) -> ImportPreview:
+    """Run the real import and take everything back, so the preview can never say something else."""
+    try:
+        with Session(
+            bind=db.connection(), autoflush=False, expire_on_commit=False, join_transaction_mode="create_savepoint"
+        ) as trial:
+            person = trial.get(User, actor.id)
+            assert person is not None
+            result, saved = _import_rows(
+                trial,
+                actor=person,
+                project_id=project_id,
+                file_bytes=file_bytes,
+                filename=filename,
+                ip_address=None,
+                owner_ids=owner_ids,
+                share_in_turn=share_in_turn,
+                choices=choices,
+            )
+            return _describe(trial, project_id, result, saved, choices)
+    finally:
+        db.rollback()
+
+
+def _describe(
+    db: Session,
+    project_id: uuid.UUID,
+    result: ImportLeadsResult,
+    saved: list[tuple[int, Lead]],
+    choices: list[ImportColumnChoice],
+) -> ImportPreview:
+    names = user_names(db, {lead.owner_id for _row, lead in saved})
+    fields = active_fields_for_project(db, project_id)
+    shares = Counter(names.get(lead.owner_id, "") for _row, lead in saved)
+    return ImportPreview(
+        created=result.created,
+        skipped=result.skipped,
+        errors=result.errors,
+        repeat_enquiries=result.repeat_enquiries,
+        rows=[
+            ImportPreviewRow(
+                row=row,
+                name=lead.full_name,
+                mobile=lead.mobile,
+                owner_name=names.get(lead.owner_id, ""),
+                values=_filled_values(lead, fields),
+            )
+            for row, lead in saved[:PREVIEW_ROWS]
+        ],
+        new_fields=[choice.label or "" for choice in choices if choice.action == "new"],
+        ignored_columns=result.ignored_columns,
+        shares=shares.most_common(),
+    )
+
+
+def _filled_values(lead: Lead, fields: list[LeadField]) -> list[tuple[str, str]]:
+    plain = [
+        (label, getattr(lead, key))
+        for key, label in TARGET_LABELS.items()
+        if key not in ("full_name", "mobile", "status", "priority", "next_followup_at")
+    ]
+    own = [(field.label, (lead.extra_values or {}).get(field.key)) for field in fields]
+    return [
+        (label, ", ".join(map(str, value)) if isinstance(value, list) else _shown(value))
+        for label, value in [*plain, *own]
+        if value not in (None, "", [])
+    ]
+
+
+def _shown(value: object) -> str:
+    if isinstance(value, Decimal):
+        return f"{value.normalize():f}"
+    return value.strftime("%d %b %Y") if isinstance(value, date) else str(value)
+
+
+def _import_rows(
+    db: Session,
+    *,
+    actor: User,
+    project_id: uuid.UUID,
+    file_bytes: bytes,
+    filename: str,
+    ip_address: str | None,
+    owner_ids: list[uuid.UUID],
+    share_in_turn: bool,
+    choices: list[ImportColumnChoice],
+) -> tuple[ImportLeadsResult, list[tuple[int, Lead]]]:
+    """Returns the leads that were saved too, each with its row."""
     project = db.get(Project, project_id)
     if project is None:
         raise AppError(ErrorCode.VALIDATION_ERROR, "Choose a project.", 422)
     company_id = project.company_id
-    owners = _import_owners(db, actor, company_id, owner_ids or [])
-    kind = filename.lower().rsplit(".", 1)[-1]
-    if kind not in {"xlsx", "xlsm", "csv"}:
-        raise _file_error("INVALID_TYPE", "Upload an Excel (.xlsx) or CSV file.")
-    if len(file_bytes) > _MAX_BYTES:
-        raise _file_error("TOO_LARGE", "File is too large (max 5 MB).")
-
-    rows_iter = _csv_rows(file_bytes) if kind == "csv" else _excel_rows(file_bytes)
-    header_row = next(rows_iter, None)
-    if header_row is None:
-        raise _file_error("EMPTY", "The file is empty.")
-    headers = [_norm_header(cell) for cell in header_row]
-    if not any(headers):
-        raise _file_error("NO_HEADERS", "The first row must contain column headers.")
-    # One row more than allowed, to know that the file goes on.
-    rows: list[tuple[int, tuple[object, ...]]] = []
-    for number, row in enumerate(rows_iter, start=2):
-        if row and not all(_is_blank(cell) for cell in row):
-            rows.append((number, row))
-        if len(rows) > _MAX_ROWS:
-            break
-
+    if share_in_turn:
+        if ASSIGN_PERMISSION not in get_permission_keys(db, actor.id):
+            raise AppError(ErrorCode.FORBIDDEN, "You cannot assign leads to other users.", 403)
+        # Nobody at work: the leads wait with the person who uploads them.
+        owners = available_salespeople(db, project)
+    else:
+        owners = _import_owners(db, actor, company_id, owner_ids)
+    rows = read_rows(file_bytes, filename)
     fields = active_fields_for_project(db, project_id)
-    notes_key = _notes_field_key(fields)
-    column_common: dict[int, str] = {}
-    column_extra: dict[int, str] = {}
-    note_indexes: list[int] = []
-    ignored_columns: list[str] = []
-    for index, header in enumerate(headers):
-        if not header:
-            continue
-        if _is_note_header(header):
-            note_indexes.append(index)
-            continue
-        common = _COMMON_ALIASES.get(header)
-        if common:
-            column_common[index] = common
-            continue
-        extra_key = _extra_key_for_header(header, fields)
-        if extra_key:
-            column_extra[index] = extra_key
-        elif header not in _ROW_IDS and any(index < len(row) and not _is_blank(row[index]) for _, row in rows):
-            ignored_columns.append(" ".join(str(header_row[index]).split())[:60])
-
-    missing = [
-        label for label, field in (("Name", "full_name"), ("Mobile", "mobile")) if field not in column_common.values()
-    ]
-    if missing:
-        raise _file_error("MISSING_COLUMN", f"The first row needs a {' and a '.join(missing)} column.")
-    if ignored_columns and not allow_unknown_columns:
-        raise AppError(
-            ErrorCode.UNKNOWN_COLUMNS,
-            f"This project has no field for: {', '.join(ignored_columns)}.",
-            409,
-            details=[{"field": "columns", "code": "UNKNOWN_COLUMN", "message": column} for column in ignored_columns],
-        )
+    plan = plan_columns(rows, fields)
+    ignored_columns = _apply_choices(db, actor, project_id, rows, plan, fields, choices, ip_address)
+    fields = active_fields_for_project(db, project_id)
+    notes_key = notes_field_key(fields)
+    column_common, column_extra, note_indexes = plan.common, plan.extra, plan.notes
+    rows = rows[plan.header_at + 1 :]
 
     created = 0
+    saved: list[tuple[int, Lead]] = []
     skipped = 0
     errors: list[ImportLeadError] = []
     repeats: list[ImportRepeatEnquiry] = []
@@ -482,8 +416,8 @@ def import_leads_from_file(
     owners = in_turn(db, project_id, owners)
 
     for position, (row_offset, row) in enumerate(rows):
-        if position >= _MAX_ROWS:
-            errors.append(ImportLeadError(row=row_offset, message=f"Stopped after {_MAX_ROWS} rows."))
+        if position >= MAX_ROWS:
+            errors.append(ImportLeadError(row=row_offset, message=f"Stopped after {MAX_ROWS} rows."))
             break
 
         values: dict[str, object] = {}
@@ -491,11 +425,11 @@ def import_leads_from_file(
             if index < len(row) and row[index] is not None and str(row[index]).strip() != "":
                 values[field_name] = row[index]
 
-        full_name = _cell_text(values.get("full_name"))
-        mobile = _cell_phone(values.get("mobile"))
+        full_name = cell_text(values.get("full_name"))
+        mobile = cell_phone(values.get("mobile"))
         if not full_name and not mobile:
             continue
-        if _shortened_number(values.get("mobile")):
+        if shortened_number(values.get("mobile")):
             skipped += 1
             errors.append(
                 ImportLeadError(
@@ -523,7 +457,7 @@ def import_leads_from_file(
         for index, key in column_extra.items():
             if index >= len(row):
                 continue
-            text = _cell_text(row[index])
+            text = cell_text(row[index])
             if text is None:
                 continue
             field_def = fields_by_key.get(key)
@@ -533,38 +467,46 @@ def import_leads_from_file(
                     extras[key] = match.group(0)
                 continue
             if field_def is not None and field_def.field_type == "date":
-                parsed = _parse_datetime(row[index])
+                parsed = parse_datetime(row[index])
                 if parsed is not None:
                     extras[key] = parsed.date().isoformat()
                 continue
+            if field_def is not None and field_def.options:
+                text = _match_options(field_def, text)
             extras[key] = text
 
         note_parts: list[str] = []
         for index in note_indexes:
             if index >= len(row):
                 continue
-            text = _cell_text(row[index])
+            text = cell_text(row[index])
             if text:
-                note_parts.append(text)
+                # A column put here by hand keeps its name, or "3" would mean nothing.
+                note_parts.append(
+                    f"{plan.names[index]}: {text}" if index in plan.unknown and plan.names[index] else text
+                )
         if note_parts:
             merged = "\n\n".join(note_parts)
             if notes_key:
                 extras[notes_key] = merged
             else:
-                existing_summary = _cell_text(values.get("call_summary")) or ""
+                existing_summary = cell_text(values.get("call_summary")) or ""
                 values["call_summary"] = f"{existing_summary}\n\n{merged}".strip() if existing_summary else merged
 
         priority = _map_priority(values.get("priority"))
         status_raw = _map_status_raw(values.get("status"))
-        enquiry_at = _parse_datetime(values.get("enquiry_date"))
-        expected = _parse_decimal(values.get("expected_value"))
-        order_amount = _parse_decimal(values.get("order_amount"))
-        email = _cell_text(values.get("email"))
-        city = _cell_text(values.get("city"))
-        company_name = _cell_text(values.get("company_name"))
-        requirement = _cell_text(values.get("requirement"))
-        lead_source = _cell_text(values.get("lead_source"))
-        call_summary = _cell_text(values.get("call_summary"))
+        enquiry_at = parse_datetime(values.get("enquiry_date"))
+        expected = parse_decimal(values.get("expected_value"))
+        order_amount = parse_decimal(values.get("order_amount"))
+        email = cell_text(values.get("email"))
+        city = cell_text(values.get("city"))
+        company_name = cell_text(values.get("company_name"))
+        requirement = cell_text(values.get("requirement"))
+        lead_source = cell_text(values.get("lead_source"))
+        alternate_mobile = cell_phone(values.get("alternate_mobile"))
+        address = cell_text(values.get("address"))
+        reference_name = cell_text(values.get("reference_name"))
+        call_summary = cell_text(values.get("call_summary"))
 
         # Resolve status against pipeline; fall back to entry stage.
         status_for_create: str | None = None
@@ -576,12 +518,15 @@ def import_leads_from_file(
         # Won and lost leads need no reminder.
         follow_at = None
         if status_for_create is None or not is_closed_stage(db, project_id, status_for_create):
-            follow_at = _followup_time(_parse_datetime(values.get("next_followup_at")))
+            follow_at = _followup_time(parse_datetime(values.get("next_followup_at")))
 
         try:
             payload = CreateLeadRequest(
                 full_name=full_name,
                 mobile=mobile,
+                alternate_mobile=alternate_mobile,
+                address=address,
+                reference_name=reference_name,
                 email=email,
                 company_name=company_name,
                 city=city,
@@ -635,10 +580,15 @@ def import_leads_from_file(
                 )
                 continue
             skipped += 1
+            twin = next((row for row, lead in saved if lead.id == existing.id), None)
             errors.append(
                 ImportLeadError(
                     row=row_offset,
-                    message=f"Already saved as {existing.lead_number}, with {holder_name}.",
+                    message=(
+                        f"Already saved as {existing.lead_number}, with {holder_name}."
+                        if twin is None
+                        else f"Same number as row {twin}."
+                    ),
                     name=full_name,
                     mobile=mobile,
                 )
@@ -648,6 +598,7 @@ def import_leads_from_file(
         try:
             lead = create_lead(db, actor=actor, payload=payload, ip_address=ip_address, imported=True)
             created += 1
+            saved.append((row_offset, lead))
             known_leads[payload.mobile] = lead.id
         except AppError as exc:
             skipped += 1
@@ -671,11 +622,20 @@ def import_leads_from_file(
                 )
             )
 
-    return ImportLeadsResult(
+    given = Counter(lead.owner_id for _row, lead in saved)
+    given.pop(actor.id, None)
+    for owner_id, count in given.items():
+        text = f"{count} new lead{'' if count == 1 else 's'} on {project.name}, from a file."
+        only = next(lead for _row, lead in saved if lead.owner_id == owner_id) if count == 1 else None
+        notify(db, user_id=owner_id, kind=NEW_LEAD, text=text, lead=only)
+    db.commit()
+
+    result = ImportLeadsResult(
         created=created,
         skipped=skipped,
         errors=errors[:50],
         repeat_enquiries=repeats,
         ignored_columns=ignored_columns,
-        headers_seen=[h for h in headers if h],
+        headers_seen=[name for name in plan.names if name],
     )
+    return result, saved

@@ -5,6 +5,7 @@ from app.auth.models import PasswordResetToken, RefreshToken
 from app.lead_fields.models import LeadField
 from app.leads.models import Lead, LeadCall
 from app.message_templates.models import MessageTemplate
+from app.notifications.models import Notification
 from app.organization.models import Company, Project, ProjectMember, Team
 from app.permissions.models import Permission, RolePermission
 from app.pipeline.models import PipelineStage
@@ -18,6 +19,7 @@ __all__ = [
     "LeadCall",
     "LeadField",
     "MessageTemplate",
+    "Notification",
     "PipelineStage",
     "Project",
     "ProjectMember",

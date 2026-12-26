@@ -12,7 +12,10 @@ Built by **Codewithash27**. Version 2.0 Beta.
 
 **Business owner**
 - See revenue, deals won, average deal size and conversion for any period, by project and by salesperson
-- Import leads from Excel or CSV, shared equally between salespeople, with a message for every row that could not be read
+- Import leads from Excel or CSV. Column names can be anything: Kairos suggests where each one goes, or adds a new field, and shows a preview before anything is saved
+- Share new leads in turn between the salespeople of a project. People on leave are left out, and leads wait in "Not shared yet" when nobody is there
+- Put an enquiry form for each project on a website, with spam protection. Every enquiry becomes a lead
+- Get a notification when a new lead was not called in time
 - Move leads on a board and change its stages
 - Choose who works on which project, and move leads from one person to another
 - Add extra fields to a project, such as roof type or budget
@@ -21,6 +24,7 @@ Built by **Codewithash27**. Version 2.0 Beta.
 - Work through one list: overdue, today, upcoming and new leads
 - Write down what the customer said and pick the next call date in one step
 - Call or open WhatsApp from the lead, using saved message templates
+- Get a notification for every new lead, and when a customer asks again
 - See only their own leads
 
 **Super admin**

@@ -13,6 +13,10 @@ from app.team.schemas import (
     MoveLeadsRequest,
     MoveLeadsResult,
     SetAssignmentRequest,
+    SetLateCallsRequest,
+    SetLeaveRequest,
+    ShareWaitingRequest,
+    ShareWaitingResult,
     TeamBoardData,
     UpdateOwnMobileRequest,
     UpdateSalespersonRequest,
@@ -23,6 +27,9 @@ from app.team.service import (
     move_leads,
     remove_salesperson,
     set_assignment,
+    set_late_call_hours,
+    set_leave,
+    share_waiting_leads,
     update_own_mobile,
     update_salesperson,
 )
@@ -136,6 +143,59 @@ def delete_salesperson(
 ) -> ApiResponse[TeamBoardData]:
     board = remove_salesperson(db, actor, user_id, client_ip(request))
     return ApiResponse(data=board, message="Salesperson deleted.")
+
+
+@router.put(
+    "/salespeople/{user_id}/leave",
+    response_model=ApiResponse[TeamBoardData],
+    summary="Set or end a salesperson's leave",
+    description="New leads skip this person up to and including that day. Leads they already have stay with them.",
+    responses=error_responses(401, 403, 422),
+)
+def put_leave(
+    user_id: uuid.UUID,
+    payload: SetLeaveRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(get_current_user),
+) -> ApiResponse[TeamBoardData]:
+    board = set_leave(db, actor, user_id, payload.away_until, client_ip(request))
+    return ApiResponse(data=board, message="Leave saved." if payload.away_until else "Back at work.")
+
+
+@router.put(
+    "/late-calls",
+    response_model=ApiResponse[TeamBoardData],
+    summary="When to hear about new leads nobody has called",
+    description="Working hours, 9 AM to 7 PM in India. Empty turns it off.",
+    responses=error_responses(401, 403, 422),
+)
+def put_late_calls(
+    payload: SetLateCallsRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(get_current_user),
+) -> ApiResponse[TeamBoardData]:
+    return ApiResponse(data=set_late_call_hours(db, actor, payload.hours, client_ip(request)), message="Saved.")
+
+
+@router.post(
+    "/share-waiting",
+    response_model=ApiResponse[ShareWaitingResult],
+    summary="Share the leads nobody has yet",
+    responses=error_responses(401, 403, 422),
+)
+def post_share_waiting(
+    payload: ShareWaitingRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(get_current_user),
+) -> ApiResponse[ShareWaitingResult]:
+    result = share_waiting_leads(db, actor, payload.project_id, client_ip(request))
+    message = f"Shared {result.shared} lead(s)."
+    if result.left:
+        message += f" {result.left} still waiting: nobody on their project is at work."
+    return ApiResponse(data=result, message=message)
 
 
 @router.post(

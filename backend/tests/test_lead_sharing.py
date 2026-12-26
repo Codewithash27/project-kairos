@@ -1,5 +1,6 @@
 """How leads come in from files and how they are shared between salespeople."""
 
+import json
 from collections import Counter
 from datetime import date, timedelta
 
@@ -61,7 +62,8 @@ async def test_import_asks_before_it_leaves_a_column_out(client):
     assert (await world.ok("GET", "/leads"))["total"] == 0
 
     text = "Name,Mobile,Budget Range\nMeera,9876500001,40 lakh\n"
-    result = await _csv(world, text, allow_unknown_columns="true")
+    skip = json.dumps([{"index": 2, "action": "skip"}])
+    result = await _csv(world, text, columns=skip)
     assert (result["created"], result["ignored_columns"]) == (1, ["Budget Range"])
 
 

@@ -1,6 +1,7 @@
 """Team board request and response schemas."""
 
 import uuid
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -30,6 +31,8 @@ class TeamPerson(BaseModel):
     company_name: str | None
     role_id: str | None = None
     works_leads: bool = False
+    # Last day of leave, empty when at work.
+    away_until: date | None = None
 
 
 class TeamRoleOption(BaseModel):
@@ -64,7 +67,33 @@ class TeamBoardData(BaseModel):
     assignments: list[TeamAssignment]
     lead_counts: list[TeamLeadCount]
     viewer: TeamPerson
+    late_call_hours: int | None = None
     roles: list[TeamRoleOption] = Field(default_factory=list)
+
+
+class SetLeaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Empty: back at work.
+    away_until: date | None
+
+
+class SetLateCallsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hours: int | None = Field(ge=1, le=40)
+
+
+class ShareWaitingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: uuid.UUID | None = None
+
+
+class ShareWaitingResult(BaseModel):
+    shared: int
+    # Still waiting: their project has nobody at work.
+    left: int
 
 
 class SetAssignmentRequest(BaseModel):

@@ -2,9 +2,9 @@
 
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import delete, exists, func, not_, select
+from sqlalchemy import ColumnElement, and_, delete, exists, func, not_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -16,7 +16,7 @@ from app.core.logging import log_event
 from app.core.security import hash_password
 from app.leads.history import share_leads
 from app.leads.models import Lead, LeadCall
-from app.leads.outcome import closed_lead_condition
+from app.leads.outcome import IST, closed_lead_condition
 from app.organization.models import ACTIVE, Company, Project, ProjectMember
 from app.roles.models import Role, UserRole
 from app.roles.service import RoleName, get_role_by_name, grantable_keys
@@ -25,6 +25,7 @@ from app.team.schemas import (
     MoveLeadsRequest,
     MoveLeadsResult,
     SetAssignmentRequest,
+    ShareWaitingResult,
     TeamAssignment,
     TeamBoardData,
     TeamCompany,
@@ -71,7 +72,7 @@ def _is_platform(user: User) -> bool:
     return is_platform_admin(user)
 
 
-def _manages_team(user: User) -> bool:
+def manages_team(user: User) -> bool:
     """Runs a business's team (assigns salespeople). The platform admin uses the platform board instead."""
     return has_permission(user, "team.manage") and not is_platform_admin(user)
 
@@ -92,10 +93,11 @@ def _person(user: User, company_name: str | None = None) -> TeamPerson:
         company_name=company_name,
         role_id=str(role_ids[0]) if len(role_ids) == 1 else None,
         works_leads=_works_leads(user),
+        away_until=user.away_until if user.away_until and user.away_until >= datetime.now(IST).date() else None,
     )
 
 
-def _team_managers(db: Session, company_id: uuid.UUID | None = None) -> list[User]:
+def team_managers(db: Session, company_id: uuid.UUID | None = None) -> list[User]:
     """People who run a business's team (Business Owners today)."""
     return [user for user in users_with_permission(db, "team.manage", company_id) if not is_platform_admin(user)]
 
@@ -107,7 +109,7 @@ def _lead_workers(db: Session, company_id: uuid.UUID | None = None) -> list[User
 
 def _is_team_member(user: User) -> bool:
     """Someone the owner runs: in the business, not another manager, not the platform admin."""
-    return not _manages_team(user) and not is_platform_admin(user)
+    return not manages_team(user) and not is_platform_admin(user)
 
 
 def _team_members(db: Session, company_id: uuid.UUID) -> list[User]:
@@ -167,7 +169,7 @@ def _assign_owners_to_project(
     actor_id: uuid.UUID,
     owner_ids: list[uuid.UUID] | None = None,
 ) -> None:
-    owners = _team_managers(db, project.company_id)
+    owners = team_managers(db, project.company_id)
     if owner_ids is not None:
         wanted = set(owner_ids)
         owners = [owner for owner in owners if owner.id in wanted]
@@ -198,7 +200,7 @@ def project_ids_for_member(db: Session, user_id: uuid.UUID) -> set[uuid.UUID]:
 def get_team_board(db: Session, actor: User, company_id: uuid.UUID | None = None) -> TeamBoardData:
     if _is_platform(actor):
         return _platform_board(db, actor, company_id)
-    if _manages_team(actor):
+    if manages_team(actor):
         return _owner_board(db, actor)
     raise _forbidden()
 
@@ -216,7 +218,7 @@ def _platform_board(db: Session, actor: User, company_id: uuid.UUID | None) -> T
     if company_id is not None:
         project_stmt = project_stmt.where(Project.company_id == company_id)
     project_rows = db.execute(project_stmt).all()
-    owners = _team_managers(db, company_id)
+    owners = team_managers(db, company_id)
     owners = [owner for owner in owners if owner.company_id is not None]
     company_names = _company_names(db, {owner.company_id for owner in owners if owner.company_id})
     project_ids = [project.id for project, _ in project_rows]
@@ -318,6 +320,7 @@ def _owner_board(db: Session, actor: User) -> TeamBoardData:
         assignments=assignments,
         lead_counts=lead_counts,
         viewer=_person(actor, company.name),
+        late_call_hours=company.late_call_hours,
         roles=[
             TeamRoleOption(id=str(role.id), name=role.name, is_system=role.company_id is None)
             for role in _role_options(db, actor)
@@ -325,13 +328,18 @@ def _owner_board(db: Session, actor: User) -> TeamBoardData:
     )
 
 
-def _salesperson_ids(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
+def lead_worker_ids(db: Session, company_id: uuid.UUID) -> set[uuid.UUID]:
     return {user.id for user in _lead_workers(db, company_id)}
 
 
 def _salesperson_member_ids(db: Session, project_id: uuid.UUID, company_id: uuid.UUID) -> set[uuid.UUID]:
     member_ids = set(db.scalars(select(ProjectMember.user_id).where(ProjectMember.project_id == project_id)).all())
-    return member_ids & _salesperson_ids(db, company_id)
+    return member_ids & lead_worker_ids(db, company_id)
+
+
+def _at_work(db: Session, user_ids: set[uuid.UUID]) -> set[uuid.UUID]:
+    today = datetime.now(IST).date()
+    return user_ids - set(db.scalars(select(User.id).where(User.id.in_(user_ids), User.away_until >= today)).all())
 
 
 def _transfer_project_leads(
@@ -392,11 +400,11 @@ def set_assignment(
     managing_sales = False
 
     if _is_platform(actor):
-        if not _manages_team(target):
+        if not manages_team(target):
             raise _validation("user_id", "NOT_OWNER", "Choose a business owner.")
         if target.company_id != project.company_id:
             raise _validation("user_id", "COMPANY_MISMATCH", "That owner belongs to a different business.")
-    elif _manages_team(actor):
+    elif manages_team(actor):
         if actor.company_id is None or actor.company_id != project.company_id:
             raise _forbidden()
         if not _works_leads(target):
@@ -446,7 +454,7 @@ def set_assignment(
                 project_id=project.id,
                 company_id=project.company_id,
                 from_owner_ids=orphaned,
-                to_owner_ids=remaining,
+                to_owner_ids=_at_work(db, remaining),
                 actor_id=actor.id,
                 ip_address=ip_address,
             )
@@ -462,7 +470,7 @@ def set_assignment(
                 project_id=project.id,
                 company_id=project.company_id,
                 from_owner_ids={target.id},
-                to_owner_ids=remaining,
+                to_owner_ids=_at_work(db, remaining),
                 actor_id=actor.id,
                 ip_address=ip_address,
             )
@@ -501,7 +509,7 @@ def create_salesperson(
     payload: CreateSalespersonRequest,
     ip_address: str | None,
 ) -> TeamBoardData:
-    if not _manages_team(actor) or actor.company_id is None:
+    if not manages_team(actor) or actor.company_id is None:
         raise _forbidden()
     _password_error(payload.password)
     role = _pick_role(db, actor, payload.role_id)
@@ -565,7 +573,7 @@ def update_salesperson(
     payload: UpdateSalespersonRequest,
     ip_address: str | None,
 ) -> TeamBoardData:
-    if not _manages_team(actor) or actor.company_id is None:
+    if not manages_team(actor) or actor.company_id is None:
         raise _forbidden()
     target = db.get(User, user_id)
     if target is None or not target.is_active or target.company_id != actor.company_id or not _is_team_member(target):
@@ -603,7 +611,7 @@ def update_own_mobile(
     payload: UpdateOwnMobileRequest,
     ip_address: str | None,
 ) -> TeamBoardData:
-    if not _manages_team(actor) or actor.company_id is None:
+    if not manages_team(actor) or actor.company_id is None:
         raise _forbidden()
     actor.mobile = payload.mobile
     actor.updated_at = datetime.now(UTC)
@@ -627,7 +635,7 @@ def remove_salesperson(
     user_id: uuid.UUID,
     ip_address: str | None,
 ) -> TeamBoardData:
-    if not _manages_team(actor) or actor.company_id is None:
+    if not manages_team(actor) or actor.company_id is None:
         raise _forbidden()
     target = db.get(User, user_id)
     if target is None or not target.is_active or target.company_id != actor.company_id or not _is_team_member(target):
@@ -659,6 +667,106 @@ def remove_salesperson(
     )
     db.commit()
     log_event(logger, "salesperson_deleted", actor_id=str(actor.id), target_id=str(target.id))
+    return get_team_board(db, actor)
+
+
+def available_salespeople(db: Session, project: Project) -> list[uuid.UUID]:
+    """Salespeople of the project who are at work today, whoever has waited longest first."""
+    return in_turn(db, project.id, sorted(_at_work(db, _salesperson_member_ids(db, project.id, project.company_id))))
+
+
+def next_salesperson(db: Session, project: Project) -> uuid.UUID | None:
+    """Who gets the next new lead. None: nobody is there, so the lead waits with the business owner."""
+    return next(iter(available_salespeople(db, project)), None)
+
+
+def waiting_lead_condition(db: Session, company_id: uuid.UUID) -> ColumnElement[bool]:
+    """Open project leads that no salesperson of that project holds."""
+    held = exists().where(
+        ProjectMember.project_id == Lead.project_id,
+        ProjectMember.user_id == Lead.owner_id,
+        ProjectMember.user_id.in_(lead_worker_ids(db, company_id)),
+    )
+    return and_(Lead.company_id == company_id, Lead.project_id.is_not(None), not_(held), not_(closed_lead_condition()))
+
+
+def share_waiting_leads(
+    db: Session, actor: User, project_id: uuid.UUID | None, ip_address: str | None
+) -> ShareWaitingResult:
+    """Give every waiting lead to the salespeople who are there now."""
+    if not manages_team(actor) or actor.company_id is None:
+        raise _forbidden()
+    mine = project_ids_for_member(db, actor.id)
+    projects = db.scalars(
+        select(Project).where(Project.company_id == actor.company_id, Project.status == ACTIVE, Project.id.in_(mine))
+    ).all()
+    shared = left = 0
+    for project in projects:
+        if project_id is not None and project.id != project_id:
+            continue
+        leads = list(
+            db.scalars(
+                select(Lead)
+                .where(
+                    waiting_lead_condition(db, actor.company_id),
+                    Lead.project_id == project.id,
+                    Lead.is_deleted.is_(False),
+                )
+                .order_by(Lead.created_at, Lead.id)
+                .with_for_update()
+            ).all()
+        )
+        people = available_salespeople(db, project)
+        if not people:
+            left += len(leads)
+            continue
+        _deal_leads(db, project.id, leads, people, actor_id=actor.id, ip_address=ip_address)
+        shared += len(leads)
+    db.commit()
+    return ShareWaitingResult(shared=shared, left=left)
+
+
+def set_leave(
+    db: Session, actor: User, user_id: uuid.UUID, away_until: date | None, ip_address: str | None
+) -> TeamBoardData:
+    if not manages_team(actor) or actor.company_id is None:
+        raise _forbidden()
+    person = db.get(User, user_id)
+    if person is None or person.company_id != actor.company_id or not person.is_active or not _works_leads(person):
+        raise _validation("user_id", "UNKNOWN_USER", "Choose a salesperson.")
+    if away_until is not None and away_until < datetime.now(IST).date():
+        raise _validation("away_until", "PAST", "Choose today or a later day.")
+    person.away_until = away_until
+    record_audit(
+        db,
+        action="salesperson_leave_set",
+        actor_id=actor.id,
+        target_type="user",
+        target_id=person.id,
+        context={"away_until": None if away_until is None else away_until.isoformat()},
+        ip_address=ip_address,
+    )
+    db.commit()
+    return get_team_board(db, actor)
+
+
+def set_late_call_hours(db: Session, actor: User, hours: int | None, ip_address: str | None) -> TeamBoardData:
+    if not manages_team(actor) or actor.company_id is None:
+        raise _forbidden()
+    company = db.get(Company, actor.company_id)
+    if company is None:
+        raise _forbidden()
+    company.late_call_hours = hours
+    record_audit(
+        db,
+        action="late_call_hours_set",
+        actor_id=actor.id,
+        target_type="company",
+        target_id=company.id,
+        context={"hours": hours},
+        ip_address=ip_address,
+    )
+    db.commit()
     return get_team_board(db, actor)
 
 
@@ -733,7 +841,7 @@ def move_leads(
     payload: MoveLeadsRequest,
     ip_address: str | None,
 ) -> MoveLeadsResult:
-    if not _manages_team(actor) or actor.company_id is None:
+    if not manages_team(actor) or actor.company_id is None:
         raise _forbidden()
     receivers = list(dict.fromkeys(payload.to_user_ids))
     if payload.from_user_id in receivers:

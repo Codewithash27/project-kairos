@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 
 import { api } from '../services/api/client'
 
-export type Assignee = { id: string; full_name: string }
+export type Assignee = { id: string; full_name: string; is_away?: boolean }
 
 /** Salespeople a lead can be given to. Empty for people who may not assign leads. */
 export function useAssignees(enabled: boolean): Assignee[] {

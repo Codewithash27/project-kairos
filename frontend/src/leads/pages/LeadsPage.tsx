@@ -13,10 +13,6 @@ import {
   ButtonBase,
   InputBase,
   Checkbox,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
   Drawer,
   FormControlLabel,
   IconButton,
@@ -68,6 +64,7 @@ import {
 } from '../types'
 import { FilterChip, MonoId, NameAvatar, PageTitle, TonePill, ViewTabs, glassSx } from '../../components/common/ui'
 import { DuplicateLeadDialog, duplicateMessage, type DuplicateWarning } from '../components/DuplicateLeadDialog'
+import { ImportLeadsDialog } from '../components/ImportLeadsDialog'
 import { useLeadStatusCounts } from '../components/LeadInsights'
 import { stageLabel, stageTone, useProjectStages } from '../stages'
 import { useAssignees } from '../useAssignees'
@@ -76,6 +73,10 @@ import { useOpenLead } from '../useOpenLead'
 const PER_PAGE = 12
 /** The "Deleted" tab. Not a real status, so it can never clash with a project's own stages. */
 const DELETED = '#deleted'
+/** Leads of the project that no salesperson has yet. */
+const WAITING = '#waiting'
+/** The salesperson whose turn it is. */
+const IN_TURN = '#turn'
 
 function ToneChip({ label, bg, color }: { label: string; bg?: string; color?: string }) {
   return <TonePill label={label} bg={bg} color={color} />
@@ -88,13 +89,6 @@ const leadCellSx = {
   color: 'text.secondary',
   minWidth: 0,
 } as const
-
-type ImportResult = {
-  created: number
-  skipped: number
-  errors: { row: number; message: string; name?: string | null; mobile?: string | null }[]
-  repeat_enquiries: { row: number; lead_number: string; owner_name: string; is_closed: boolean }[]
-}
 
 type LeadForm = {
   project_id: string
@@ -166,6 +160,7 @@ export function LeadsPage() {
   const canUpdate = Boolean(user?.permissions.includes('leads.update'))
   const canDelete = Boolean(user?.permissions.includes('leads.delete'))
   const canAssign = Boolean(user?.permissions.includes('leads.assign'))
+  const canShare = Boolean(user?.permissions.includes('team.manage') && !user?.is_platform_admin)
   const assignees = useAssignees(canAssign)
   // Sees the whole business (owner) vs works only inside assigned projects (salesperson).
   const isSales = Boolean(user) && user?.data_scope !== 'all'
@@ -192,20 +187,12 @@ export function LeadsPage() {
   const [deleting, setDeleting] = useState(false)
   const { plan } = useFollowupPlan()
   const [importOpen, setImportOpen] = useState(false)
-  const [importProjectId, setImportProjectId] = useState('')
-  const [importFile, setImportFile] = useState<File | null>(null)
-  const [importOwnerIds, setImportOwnerIds] = useState<string[]>([])
-  const [importing, setImporting] = useState(false)
-  const [importResult, setImportResult] = useState<ImportResult | null>(null)
-  const [importError, setImportError] = useState('')
-  const [unknownColumns, setUnknownColumns] = useState<string[]>([])
   const [form, setForm] = useState<LeadForm>(blankForm())
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [projectFields, setProjectFields] = useState<LeadField[]>([])
   const [fieldsByProject, setFieldsByProject] = useState<Record<string, LeadField[]>>({})
   const [fieldsDrawerOpen, setFieldsDrawerOpen] = useState(false)
   const [manageProjectId, setManageProjectId] = useState('')
-  const importInputRef = useRef<HTMLInputElement | null>(null)
 
   const columnFieldsUnion = useMemo(() => {
     const map = new Map<string, LeadField>()
@@ -297,61 +284,6 @@ export function LeadsPage() {
     [projectFields],
   )
 
-  function clearImportAnswer() {
-    setImportResult(null)
-    setImportError('')
-    setUnknownColumns([])
-  }
-
-  async function runImport(allowUnknownColumns: boolean) {
-    if (!importFile || !importProjectId) return
-    setImporting(true)
-    setError('')
-    setNotice('')
-    clearImportAnswer()
-    try {
-      const body = new FormData()
-      body.append('project_id', importProjectId)
-      body.append('file', importFile)
-      for (const id of importOwnerIds) body.append('owner_ids', id)
-      if (allowUnknownColumns) body.append('allow_unknown_columns', 'true')
-      const result = await api.postForm<ImportResult>('/api/v1/leads/import', body)
-      const { created, errors, repeat_enquiries: repeats } = result.data
-      if (created > 0 || repeats.length > 0) setProjectFilter(importProjectId)
-      if (errors.length === 0 && repeats.length === 0) {
-        setImportOpen(false)
-        setImportFile(null)
-        setNotice(result.message || `Imported ${created} lead(s).`)
-      } else {
-        // Something to read: stay open. The file is done, so Import is off until a new one is chosen.
-        setImportFile(null)
-        setImportResult(result.data)
-      }
-      await load()
-      refreshReminderBadge()
-    } catch (requestError) {
-      if (requestError instanceof ApiError && requestError.code === 'UNKNOWN_COLUMNS') {
-        setUnknownColumns(requestError.details.map((detail) => detail.message))
-      } else {
-        setImportError(
-          requestError instanceof ApiError
-            ? requestError.message
-            : 'Could not import leads. Check the file and try again.',
-        )
-      }
-    } finally {
-      setImporting(false)
-    }
-  }
-
-  function closeImportDialog() {
-    if (importing) return
-    setImportOpen(false)
-    setImportFile(null)
-    clearImportAnswer()
-    if (importInputRef.current) importInputRef.current.value = ''
-  }
-
   const fetchFields = useCallback(async (selected: string) => {
     if (!selected) return [] as LeadField[]
     try {
@@ -395,6 +327,7 @@ export function LeadsPage() {
       const params = new URLSearchParams({ limit: String(PER_PAGE), offset: String((page - 1) * PER_PAGE) })
       if (searchTerm) params.set('search', searchTerm)
       if (status === DELETED) params.set('deleted', 'true')
+      else if (status === WAITING) params.set('waiting', 'true')
       else if (status) params.set('status', status)
       if (priority) params.set('priority', priority)
       if (source) params.set('source', source)
@@ -430,7 +363,7 @@ export function LeadsPage() {
 
   // A stage of one project may not exist in the next one.
   useEffect(() => {
-    setStatus((current) => (current === DELETED ? current : ''))
+    setStatus((current) => (current === DELETED || current === WAITING ? current : ''))
   }, [projectFilter])
 
   const stages = useProjectStages(projectFilter)
@@ -502,7 +435,7 @@ export function LeadsPage() {
   async function openCreate() {
     const list = projects.length ? projects : await loadProjects()
     const first = list[0]?.id ?? ''
-    setForm(blankForm(first))
+    setForm({ ...blankForm(first), owner_id: canAssign && first ? IN_TURN : '' })
     setFieldErrors({})
     setCreateError('')
     await loadProjectFields(first)
@@ -534,6 +467,23 @@ export function LeadsPage() {
     [load, refreshOpenLead],
   )
 
+  async function shareWaiting() {
+    setSaving(true)
+    setError('')
+    setNotice('')
+    try {
+      const result = await api.post<{ shared: number }>('/api/v1/team/share-waiting', { project_id: projectFilter })
+      // Loading the list clears the old error, so the answer comes after it.
+      await load()
+      if (result.data.shared > 0) setNotice(result.message)
+      else setError('Nobody on this project is at work. Add a salesperson on Team, or end a leave.')
+    } catch (requestError) {
+      setError(requestError instanceof ApiError ? requestError.message : 'Could not share the leads.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function restoreLead(lead: Lead, allowDuplicate = false) {
     setSaving(true)
     setError('')
@@ -557,6 +507,8 @@ export function LeadsPage() {
   }
 
   useEffect(() => {
+    // Closed again: the same link may open it once more.
+    if (!openLeadId) openedFromQuery.current = null
     if (!openLeadId || loading || openedFromQuery.current === openLeadId) return
 
     let cancelled = false
@@ -635,7 +587,7 @@ export function LeadsPage() {
       requirement: form.requirement.trim() || null,
       expected_value: form.expected_value.trim() || null,
       ...(formStage?.is_won ? { order_amount: form.order_amount.trim() || null } : {}),
-      ...(form.owner_id ? { owner_id: form.owner_id } : {}),
+      ...(form.owner_id === IN_TURN ? { share_in_turn: true } : form.owner_id ? { owner_id: form.owner_id } : {}),
       enquiry_date: form.enquiry_date.trim() || null,
       reference_name: form.reference_name.trim() || null,
       call_summary: form.call_summary.trim() || null,
@@ -871,10 +823,12 @@ export function LeadsPage() {
               slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }}
               onChange={(event) => setForm((current) => ({ ...current, owner_id: event.target.value }))}
             >
+              <MenuItem value={IN_TURN}>Whose turn it is</MenuItem>
               <MenuItem value="">Keep with me</MenuItem>
               {assignees.map((person) => (
                 <MenuItem key={person.id} value={person.id}>
                   {person.full_name}
+                  {person.is_away ? ' (on leave)' : ''}
                 </MenuItem>
               ))}
             </TextField>
@@ -1094,11 +1048,6 @@ export function LeadsPage() {
                   onClick={() => {
                     setError('')
                     setNotice('')
-                    clearImportAnswer()
-                    setImportFile(null)
-                    setImportOwnerIds([])
-                    if (importInputRef.current) importInputRef.current.value = ''
-                    setImportProjectId(projectFilter || projects[0]?.id || '')
                     setImportOpen(true)
                   }}
                   sx={toolbarIconSx}
@@ -1173,6 +1122,9 @@ export function LeadsPage() {
             label: stage.label,
             count: statusCounts ? (statusCounts.byStatus[stage.key] ?? 0) : undefined,
           })),
+          ...(canAssign && (statusCounts?.waiting || status === WAITING)
+            ? [{ value: WAITING, label: 'Not shared yet', count: statusCounts?.waiting }]
+            : []),
           ...(canDelete ? [{ value: DELETED, label: 'Deleted' }] : []),
         ]}
       />
@@ -1241,11 +1193,18 @@ export function LeadsPage() {
           <Typography sx={{ fontSize: 12, color: 'text.secondary', fontVariantNumeric: 'tabular-nums', display: { xs: 'none', sm: 'block' } }}>
             {total} lead{total === 1 ? '' : 's'}
           </Typography>
+          {status === WAITING && total > 0 && canShare ? (
+            <Button size="small" variant="contained" disabled={saving} onClick={() => void shareWaiting()}>
+              Share now
+            </Button>
+          ) : null}
         </Stack>
         {items.length === 0 ? (
           <Typography color="text.secondary" sx={{ p: 3 }}>
             {status === DELETED
               ? 'No deleted leads.'
+              : status === WAITING
+              ? 'Every open lead is with a salesperson.'
               : status || searchTerm || activeFilterCount
               ? 'No leads match these filters.'
               : canCreate && projects.length
@@ -1488,185 +1447,20 @@ export function LeadsPage() {
       </Box>
 
 
-      <Dialog
+      <ImportLeadsDialog
         open={importOpen}
-        onClose={(_event, reason) => {
-          if (reason === 'backdropClick' || reason === 'escapeKeyDown') return
-          closeImportDialog()
+        projects={projects}
+        startProjectId={projectFilter || projects[0]?.id || ''}
+        assignees={canAssign ? assignees : []}
+        onClose={() => setImportOpen(false)}
+        onImported={(projectId, message) => {
+          setProjectFilter(projectId)
+          if (message) setNotice(message)
+          void load()
+          void loadFieldsForProject(projectId)
+          refreshReminderBadge()
         }}
-        disableEscapeKeyDown
-        fullScreen={phone}
-        fullWidth
-        maxWidth="xs"
-      >
-        <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pr: 1, py: 1.5 }}>
-          <Box component="span" sx={{ flex: 1 }}>
-            Import leads
-          </Box>
-          <IconButton
-            aria-label="Close"
-            color="error"
-            onClick={closeImportDialog}
-            edge="end"
-            size="small"
-            disabled={importing}
-          >
-            <CloseOutlinedIcon fontSize="small" />
-          </IconButton>
-        </DialogTitle>
-        <DialogContent sx={{ pt: 0.5, pb: 1.5 }}>
-          <Stack spacing={1.5} sx={{ pt: 0.5 }}>
-            <Typography variant="caption" color="text.secondary">
-              Excel or CSV, up to 500 rows. The first row holds the column names, with at least Name and Mobile.
-            </Typography>
-            <TextField
-              select
-              label="Project"
-              value={importProjectId}
-              onChange={(event) => {
-                setImportProjectId(event.target.value)
-                clearImportAnswer()
-              }}
-              required
-              fullWidth
-              disabled={importing}
-            >
-              {projects.map((project) => (
-                <MenuItem key={project.id} value={project.id}>
-                  {project.name}
-                </MenuItem>
-              ))}
-            </TextField>
-            {canAssign ? (
-              <TextField
-                select
-                label="Give leads to"
-                value={importOwnerIds}
-                fullWidth
-                disabled={importing}
-                helperText={
-                  importOwnerIds.length > 1
-                    ? 'Shared equally. Whoever has waited longest gets the first one.'
-                    : 'Choose one or more salespeople.'
-                }
-                slotProps={{
-                  inputLabel: { shrink: true },
-                  select: {
-                    multiple: true,
-                    displayEmpty: true,
-                    renderValue: (value) => {
-                      const names = assignees.filter((person) => (value as string[]).includes(person.id))
-                      return (
-                        <Typography component="span" noWrap sx={{ font: 'inherit', minWidth: 0 }}>
-                          {names.length ? names.map((person) => person.full_name).join(', ') : 'Keep with me'}
-                        </Typography>
-                      )
-                    },
-                  },
-                }}
-                onChange={(event) => setImportOwnerIds(event.target.value as unknown as string[])}
-              >
-                {assignees.map((person) => (
-                  <MenuItem key={person.id} value={person.id}>
-                    <Checkbox size="small" checked={importOwnerIds.includes(person.id)} sx={{ p: 0.5, mr: 0.5 }} />
-                    {person.full_name}
-                  </MenuItem>
-                ))}
-              </TextField>
-            ) : null}
-            <input
-              ref={importInputRef}
-              type="file"
-              accept=".xlsx,.xlsm,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-              hidden
-              onChange={(event) => {
-                const next = event.target.files?.[0] ?? null
-                setImportFile(next)
-                clearImportAnswer()
-                // So the same file can be chosen again after it was corrected.
-                event.target.value = ''
-              }}
-            />
-            <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-              <Button
-                variant="outlined"
-                onClick={() => importInputRef.current?.click()}
-                disabled={importing}
-              >
-                Choose file
-              </Button>
-              <Typography variant="body2" color="text.secondary" noWrap sx={{ maxWidth: 260 }}>
-                {importFile ? importFile.name : 'No file selected'}
-              </Typography>
-            </Stack>
-            {importError ? <ErrorAlert message={importError} /> : null}
-            {unknownColumns.length > 0 ? (
-              <Alert severity="warning">
-                This project has no field for: <strong>{unknownColumns.join(', ')}</strong>. Nothing is imported yet.
-                Import anyway to leave this out, or add the field with Manage fields first.
-              </Alert>
-            ) : null}
-            {importResult ? (
-              <Stack spacing={1}>
-                <Alert severity={importResult.created + importResult.repeat_enquiries.length > 0 ? 'success' : 'warning'}>
-                  Imported {importResult.created} lead(s)
-                  {importResult.skipped ? `; skipped ${importResult.skipped}` : ''}.
-                </Alert>
-                {importResult.repeat_enquiries.length > 0 ? (
-                  <Box sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, px: 1.5, py: 1 }}>
-                    <Typography variant="body2" fontWeight={600}>
-                      Asked again
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 0.5 }}>
-                      Written in the history of the lead you already have. Open leads are due for a call now.
-                    </Typography>
-                    <Box sx={{ maxHeight: 140, overflow: 'auto' }}>
-                      {importResult.repeat_enquiries.map((item) => (
-                        <Typography key={item.row} variant="body2" color="text.secondary">
-                          {item.lead_number}, with {item.owner_name}
-                          {item.is_closed ? ' (closed lead)' : ''}
-                        </Typography>
-                      ))}
-                    </Box>
-                  </Box>
-                ) : null}
-                {importResult.errors.length > 0 ? (
-                  <Box
-                    sx={{
-                      maxHeight: 180,
-                      overflow: 'auto',
-                      border: '1px solid',
-                      borderColor: 'divider',
-                      borderRadius: 1,
-                      px: 1.5,
-                      py: 1,
-                    }}
-                  >
-                    {importResult.errors.map((item) => (
-                      <Typography key={`${item.row}-${item.message}`} variant="body2" color="text.secondary">
-                        Row {item.row}
-                        {item.name ? ` (${item.name})` : ''}: {item.message}
-                      </Typography>
-                    ))}
-                  </Box>
-                ) : null}
-              </Stack>
-            ) : null}
-          </Stack>
-        </DialogContent>
-        <DialogActions sx={{ px: 2, pb: 1.5 }}>
-          <Button color="error" onClick={closeImportDialog} disabled={importing}>
-            Close
-          </Button>
-          <Button
-            variant="contained"
-            disabled={importing || !importProjectId || !importFile}
-            onClick={() => void runImport(unknownColumns.length > 0)}
-          >
-            {importing ? 'Importing…' : unknownColumns.length > 0 ? 'Import anyway' : 'Import'}
-          </Button>
-        </DialogActions>
-      </Dialog>
+      />
 
       <Drawer
         anchor="right"

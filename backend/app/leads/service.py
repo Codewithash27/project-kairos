@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import BigInteger, and_, case, cast, func, or_, select, text
+from sqlalchemy import BigInteger, and_, case, cast, false, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -21,7 +21,7 @@ from app.common.exceptions import AppError, ErrorCode
 from app.common.mobile import normalize_lead_mobile
 from app.core.logging import log_event
 from app.lead_fields.service import active_fields_for_project, normalize_extra_values
-from app.leads.history import activity_message, owner_change, owner_ids_in, user_names
+from app.leads.history import activity_message, owner_change, owner_ids_in, set_owner, user_names
 from app.leads.models import Lead, LeadCall
 from app.leads.outcome import IST, closed_lead_condition, lead_day_moment, mark_lead_outcome
 from app.leads.schemas import (
@@ -39,6 +39,7 @@ from app.leads.schemas import (
     normalize_priority,
     normalize_status,
 )
+from app.notifications.service import ASKED_AGAIN, MOVED, NEW_LEAD, lead_name, notify
 from app.organization.models import ACTIVE, Company, Project
 from app.permissions.service import get_permission_keys
 from app.pipeline.service import (
@@ -49,7 +50,13 @@ from app.pipeline.service import (
     is_lost_stage,
     is_won_stage,
 )
-from app.team.service import ensure_project_member, mark_lead_turn, project_ids_for_member
+from app.team.service import (
+    ensure_project_member,
+    mark_lead_turn,
+    next_salesperson,
+    project_ids_for_member,
+    waiting_lead_condition,
+)
 from app.users.models import User
 
 _PRIORITY_FILTER_VALUES: dict[str, tuple[str, ...]] = {
@@ -100,6 +107,7 @@ class LeadFilters:
     followup_to: date | None = None
     sort: str = "newest"
     deleted: bool = False
+    waiting: bool = False
 
 
 def _validation(field: str, code: str, message: str) -> AppError:
@@ -178,7 +186,7 @@ def _visible(db: Session, actor: User, lead_id: uuid.UUID) -> Lead:
     return lead
 
 
-def _lock_company(db: Session, company_id: uuid.UUID) -> None:
+def lock_company(db: Session, company_id: uuid.UUID) -> None:
     """Two people saving at the same moment must not get the same lead number or slip past the duplicate check."""
     db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(str(company_id), 0))))
 
@@ -367,6 +375,8 @@ def list_leads(
     conditions: list[ColumnElement[bool]] = list(visible)
     if filters.owner_id is not None:
         conditions.append(Lead.owner_id == filters.owner_id)
+    if filters.waiting:
+        conditions.append(_waiting(db, actor))
     if filters.status is not None:
         key = normalize_status(filters.status)
         status_values = _STATUS_FILTER_VALUES.get(key, (key, filters.status))
@@ -413,6 +423,10 @@ def list_leads(
     return list(db.scalars(stmt).all()), total
 
 
+def _waiting(db: Session, actor: User) -> ColumnElement[bool]:
+    return false() if actor.company_id is None else waiting_lead_condition(db, actor.company_id)
+
+
 def lead_due_counts(
     db: Session,
     *,
@@ -448,7 +462,10 @@ def lead_status_counts(db: Session, *, actor: User, project_id: uuid.UUID | None
     for status, count in rows:
         key = normalize_status(status)
         by_status[key] = by_status.get(key, 0) + int(count)
-    return LeadStatusCounts(total=sum(by_status.values()), by_status=by_status)
+    waiting = 0
+    if ASSIGN_PERMISSION in get_permission_keys(db, actor.id):
+        waiting = int(db.scalar(select(func.count()).select_from(Lead).where(*visible, _waiting(db, actor))) or 0)
+    return LeadStatusCounts(total=sum(by_status.values()), by_status=by_status, waiting=waiting)
 
 
 def list_assignees(db: Session, *, actor: User, company_id: uuid.UUID | None = None) -> LeadAssigneeList:
@@ -463,7 +480,17 @@ def list_assignees(db: Session, *, actor: User, company_id: uuid.UUID | None = N
         if user.is_active and record_is_in_scope(scope, owner_id=user.id, company_id=company)
     ]
     people.sort(key=lambda user: user.full_name.lower())
-    return LeadAssigneeList(items=[LeadAssignee(id=str(user.id), full_name=user.full_name) for user in people])
+    today = datetime.now(IST).date()
+    return LeadAssigneeList(
+        items=[
+            LeadAssignee(
+                id=str(user.id),
+                full_name=user.full_name,
+                is_away=user.away_until is not None and user.away_until >= today,
+            )
+            for user in people
+        ]
+    )
 
 
 def get_lead(db: Session, *, actor: User, lead_id: uuid.UUID) -> Lead:
@@ -484,6 +511,7 @@ def create_lead(
     payload: CreateLeadRequest,
     ip_address: str | None,
     imported: bool = False,
+    from_website: bool = False,
 ) -> Lead:
     mobile = _clean_mobile(payload.mobile, "mobile")
     if mobile is None:
@@ -491,16 +519,29 @@ def create_lead(
     alternate = _clean_mobile(payload.alternate_mobile, "alternate_mobile")
     company_id = _company_id_for_create(db, actor, payload.company_id)
     owner_id = actor.id if payload.owner_id is None else payload.owner_id
+    if payload.share_in_turn and payload.owner_id is None and payload.project_id is not None:
+        if ASSIGN_PERMISSION not in get_permission_keys(db, actor.id):
+            raise AppError(ErrorCode.FORBIDDEN, "You cannot assign leads to other users.", 403)
+        lock_company(db, company_id)
+        chosen = _project_for_lead(db, actor, company_id, payload.project_id, required=True)
+        # Nobody at work on the project: it waits with the person who adds it.
+        owner_id = (None if chosen is None else next_salesperson(db, chosen)) or actor.id
     if payload.owner_id is None and actor.company_id != company_id:
         raise _validation("owner_id", "REQUIRED", "Owner is required.")
-    _owner_for_company(db, actor, owner_id, company_id, reassigning=owner_id != actor.id)
+    if not from_website:
+        _owner_for_company(db, actor, owner_id, company_id, reassigning=owner_id != actor.id)
     require_project = not sees_whole_business(actor)
-    project = _project_for_lead(db, actor, company_id, payload.project_id, required=require_project)
+    project = (
+        db.get(Project, payload.project_id)
+        if from_website
+        else _project_for_lead(db, actor, company_id, payload.project_id, required=require_project)
+    )
     extras = normalize_extra_values(
         db,
         None if project is None else project.id,
         payload.extra_values,
-        require_required=True,
+        # A visitor of the website cannot know the fields of the project.
+        require_required=not from_website,
     )
     project_id_for_stage = None if project is None else project.id
     status_key = (
@@ -508,7 +549,7 @@ def create_lead(
         if payload.status is None
         else assert_stage_key(db, project_id_for_stage, payload.status)
     )
-    _lock_company(db, company_id)
+    lock_company(db, company_id)
     if not payload.allow_duplicate:
         check_duplicate_mobile(db, actor, company_id=company_id, mobile=mobile)
     if owner_id != actor.id and project is not None:
@@ -536,6 +577,7 @@ def create_lead(
         call_summary=payload.call_summary,
         lead_source=payload.lead_source,
         owner_id=owner_id,
+        owner_since=now,
         created_by_id=actor.id,
         status=status_key,
         priority=payload.priority,
@@ -566,7 +608,7 @@ def create_lead(
     record_audit(
         db,
         action="lead_created",
-        actor_id=actor.id,
+        actor_id=None if from_website else actor.id,
         target_type="lead",
         target_id=lead.id,
         context={
@@ -575,9 +617,15 @@ def create_lead(
             "owner_id": str(owner_id),
             "status": lead.status,
             "imported": imported,
+            "from_website": from_website,
         },
         ip_address=ip_address,
     )
+    # An import sends one message for all its leads.
+    if owner_id != actor.id and not imported:
+        where = "" if project is None else f" on {project.name}"
+        came = " from the website" if from_website else ""
+        notify(db, user_id=owner_id, kind=NEW_LEAD, text=f"New lead{came}: {lead_name(lead)}{where}.", lead=lead)
     first_note = (payload.call_summary or "").strip()
     if first_note:
         db.add(
@@ -599,7 +647,7 @@ def create_lead(
 def record_repeat_enquiry(
     db: Session,
     *,
-    actor: User,
+    actor: User | None,
     lead: Lead,
     asked_on: date,
     source: str | None,
@@ -609,6 +657,7 @@ def record_repeat_enquiry(
     """A customer who is already a lead asked again: write it down and bring the follow-up to today.
 
     Only a date later than the last known enquiry counts, so uploading the same file twice changes nothing.
+    On the website (no actor) a different message on the same day counts too.
     """
     now = datetime.now(UTC)
     today = now.astimezone(IST).date()
@@ -621,12 +670,14 @@ def record_repeat_enquiry(
         )
     ).all()
     dates = [date.fromisoformat(str(row["date"])) for row in earlier if row and row.get("date")]
-    if not max([known, *dates]) < asked_on <= today:
+    is_newer = max([known, *dates]) < asked_on <= today
+    said = [lead.requirement, *(row.get("requirement") for row in earlier if row)]
+    if not is_newer and (actor is not None or not requirement or requirement in said):
         return False
     record_audit(
         db,
         action="lead_enquired_again",
-        actor_id=actor.id,
+        actor_id=None if actor is None else actor.id,
         target_type="lead",
         target_id=lead.id,
         context={"date": asked_on.isoformat(), "source": source, "requirement": requirement},
@@ -637,6 +688,8 @@ def record_repeat_enquiry(
     ):
         lead.next_followup_at = now
     lead.updated_at = now
+    if actor is None or lead.owner_id != actor.id:
+        notify(db, user_id=lead.owner_id, kind=ASKED_AGAIN, text=f"{lead_name(lead)} asked again.", lead=lead)
     db.commit()
     return True
 
@@ -700,7 +753,7 @@ def _apply_lead_update(
         if mobile is None:
             raise _validation("mobile", "REQUIRED", "Mobile is required.")
         if mobile != lead.mobile and not payload.allow_duplicate:
-            _lock_company(db, lead.company_id)
+            lock_company(db, lead.company_id)
             check_duplicate_mobile(db, actor, company_id=lead.company_id, mobile=mobile, lead_id=lead.id)
         lead.mobile = mobile
     for name in _PLAIN_FIELDS:
@@ -758,7 +811,9 @@ def _apply_lead_update(
             raise _validation("owner_id", "REQUIRED", "Owner is required.")
         if payload.owner_id != lead.owner_id:
             _owner_for_company(db, actor, payload.owner_id, lead.company_id, reassigning=True)
-            lead.owner_id = payload.owner_id
+            set_owner(lead, payload.owner_id, now)
+            if lead.owner_id != actor.id:
+                notify(db, user_id=lead.owner_id, kind=MOVED, text=f"{lead_name(lead)} is yours now.", lead=lead)
     if lead.project_id is not None and (lead.owner_id != before["owner_id"] or lead.project_id != before["project_id"]):
         _ensure_owner_on_project(db, project_id=lead.project_id, owner_id=lead.owner_id, actor=actor)
 
@@ -855,7 +910,7 @@ def restore_lead(
     ):
         raise _not_found()
     if not allow_duplicate:
-        _lock_company(db, lead.company_id)
+        lock_company(db, lead.company_id)
         check_duplicate_mobile(db, actor, company_id=lead.company_id, mobile=lead.mobile, lead_id=lead.id)
     lead.status = equivalent_stage_key(
         db,
@@ -868,7 +923,7 @@ def restore_lead(
     mark_lead_outcome(lead, won=is_won_stage(db, lead.project_id, lead.status), now=now)
     owner = db.get(User, lead.owner_id)
     if (owner is None or not owner.is_active) and actor.company_id == lead.company_id:
-        lead.owner_id = actor.id
+        set_owner(lead, actor.id, now)
     lead.is_deleted = False
     lead.updated_at = now
     record_audit(

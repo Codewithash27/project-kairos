@@ -599,7 +599,7 @@ async def test_lists_are_counted_and_sorted_on_the_server(client: AsyncClient) -
 
     await world.as_rep(0)
     counts = await world.ok("GET", f"/leads/status-counts?project_id={world.project}")
-    assert counts == {"total": 3, "by_status": {"new": 3}}
+    assert counts == {"total": 3, "by_status": {"new": 3}, "waiting": 0}
 
     async def names(query: str) -> list[str]:
         return [row["full_name"] for row in (await world.ok("GET", f"/leads?{query}"))["items"]]

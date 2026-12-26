@@ -27,9 +27,11 @@ import { LoadingScreen } from '../../components/common/LoadingScreen'
 import { ApiError } from '../../services/api/errors'
 import { api } from '../../services/api/client'
 import { useAuth } from '../../store/auth-context'
+import { WebsiteFormDialog } from '../components/WebsiteFormDialog'
 import { ActionIcon, DataTable, Segmented, type Column } from '../../components/common/DataTable'
 import { PageTitle, Pill } from '../../components/common/ui'
 import AddRoundedIcon from '@mui/icons-material/AddRounded'
+import WebOutlinedIcon from '@mui/icons-material/WebOutlined'
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
 import WorkOutlineOutlinedIcon from '@mui/icons-material/WorkOutlineOutlined'
 import ArrowForwardRoundedIcon from '@mui/icons-material/ArrowForwardRounded'
@@ -73,6 +75,9 @@ export function ProjectsPage() {
   const navigate = useNavigate()
   const { user } = useAuth()
   const canOpenLeads = Boolean(user?.permissions.includes('leads.read') && !user?.is_platform_admin)
+  // The business owner's form. The platform admin does not take leads.
+  const canSetForm = Boolean(user?.permissions.includes('team.manage') && !user?.is_platform_admin)
+  const [formProject, setFormProject] = useState<ProjectItem | null>(null)
   const [data, setData] = useState<ProjectList | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -386,6 +391,9 @@ export function ProjectsPage() {
               {canOpenLeads ? (
                 <ActionIcon title="Open leads" icon={ArrowForwardRoundedIcon} onClick={() => navigate(`/app/leads?project=${project.id}`)} />
               ) : null}
+              {canSetForm && project.status === 'active' ? (
+                <ActionIcon title="Website form" icon={WebOutlinedIcon} onClick={() => setFormProject(project)} />
+              ) : null}
               {data?.can_create ? <ActionIcon title={`Edit ${project.name}`} icon={EditOutlinedIcon} onClick={() => openEdit(project)} /> : null}
               {data?.can_create ? (
                 <DeleteIconButton
@@ -504,6 +512,9 @@ export function ProjectsPage() {
                 </Button>
               ) : null}
               <Box sx={{ flex: 1 }} />
+              {canSetForm && project.status === 'active' ? (
+                <ActionIcon title="Website form" icon={WebOutlinedIcon} onClick={() => setFormProject(project)} />
+              ) : null}
               {data?.can_create ? (
                 <Tooltip title="Edit project">
                   <IconButton
@@ -668,6 +679,8 @@ export function ProjectsPage() {
           </DialogActions>
         </Box>
       </Dialog>
+
+      {formProject ? <WebsiteFormDialog project={formProject} onClose={() => setFormProject(null)} /> : null}
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

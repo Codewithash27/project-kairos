@@ -5,10 +5,11 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.auth.schemas import normalize_email
 from app.common.mobile import normalize_lead_mobile
+from app.lead_fields.schemas import FieldType
 from app.leads.models import Lead
 
 LeadStatus = str
@@ -94,6 +95,8 @@ class CreateLeadRequest(BaseModel):
     extra_values: dict[str, Any] | None = None
     # Save even though another lead of this business has the same mobile number.
     allow_duplicate: bool = False
+    # Without an owner: give it to the salesperson of the project who has waited longest.
+    share_in_turn: bool = False
 
     @field_validator("full_name")
     @classmethod
@@ -245,6 +248,79 @@ class ImportLeadError(BaseModel):
     mobile: str | None = None
 
 
+class ImportFieldTarget(BaseModel):
+    """A place on the lead that no column of the file fills yet."""
+
+    key: str
+    label: str
+    is_required: bool
+
+
+class ImportSuggestion(BaseModel):
+    action: Literal["new", "use", "skip"]
+    target: str | None
+    label: str | None
+    field_type: FieldType
+
+
+class ImportColumn(BaseModel):
+    """A column nobody knows, with what it holds."""
+
+    index: int
+    name: str
+    samples: list[str]
+    filled: int
+    field_types: list[FieldType]
+    suggestion: ImportSuggestion
+
+
+class ImportCheck(BaseModel):
+    rows: int
+    is_cut: bool
+    matched: list[str]
+    columns: list[ImportColumn]
+    targets: list[ImportFieldTarget]
+    can_add_fields: bool
+
+
+class ImportColumnChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    index: int = Field(ge=0)
+    action: Literal["new", "use", "skip"]
+    target: str | None = Field(default=None, max_length=60)
+    label: str | None = Field(default=None, max_length=60)
+    field_type: FieldType = "text"
+
+    @model_validator(mode="after")
+    def use_needs_target(self) -> "ImportColumnChoice":
+        if self.action == "use" and not self.target:
+            raise ValueError("Choose where the column goes.")
+        return self
+
+
+class ImportPreviewRow(BaseModel):
+    row: int
+    name: str
+    mobile: str
+    owner_name: str
+    # Label and value of the other filled fields.
+    values: list[tuple[str, str]]
+
+
+class ImportPreview(BaseModel):
+    """What an import would do. Nothing is saved."""
+
+    created: int
+    skipped: int
+    errors: list[ImportLeadError]
+    repeat_enquiries: list["ImportRepeatEnquiry"]
+    rows: list[ImportPreviewRow]
+    new_fields: list[str]
+    ignored_columns: list[str]
+    shares: list[tuple[str, int]]
+
+
 class ImportRepeatEnquiry(BaseModel):
     """A customer who is already a lead and has asked again."""
 
@@ -272,11 +348,14 @@ class LeadDueCounts(BaseModel):
 class LeadStatusCounts(BaseModel):
     total: int
     by_status: dict[str, int]
+    # Open leads no salesperson has yet. Zero for people who may not give leads.
+    waiting: int = 0
 
 
 class LeadAssignee(BaseModel):
     id: str
     full_name: str
+    is_away: bool = False
 
 
 class LeadAssigneeList(BaseModel):

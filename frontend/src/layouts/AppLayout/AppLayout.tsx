@@ -1,11 +1,9 @@
 import CloseOutlinedIcon from '@mui/icons-material/CloseOutlined'
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
 import MenuOutlinedIcon from '@mui/icons-material/MenuOutlined'
-import NotificationsNoneRoundedIcon from '@mui/icons-material/NotificationsNoneRounded'
 import {
   AppBar,
   Avatar,
-  Badge,
   Box,
   Button,
   ButtonBase,
@@ -32,6 +30,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { roleLabel } from '../../access/role-label'
 import { AiAssistant } from '../../assistant/AiAssistant'
 import { ChangePasswordDialog } from '../../auth/components/ChangePasswordDialog'
+import { NotificationBell } from '../../notifications/NotificationBell'
 import { useAuth } from '../../store/auth-context'
 import { CommandPalette, Kbd } from './CommandPalette'
 import { MobileTabBar } from './MobileTabBar'
@@ -223,23 +222,7 @@ export function AppLayout() {
                 <Kbd>Ctrl K</Kbd>
               </Box>
             </ButtonBase>
-            {showReminders ? (
-              <Tooltip title={dueCount ? `${dueCount} late or due today` : 'Nothing due today'}>
-                <IconButton
-                  aria-label={dueCount ? `Reminders, ${dueCount} late or due today` : 'Reminders'}
-                  onClick={() => navigate('/app/reminders')}
-                  sx={{ width: 40, height: 40, border: '1px solid var(--c-line)', borderRadius: '12px', bgcolor: 'var(--c-field)' }}
-                >
-                  <Badge
-                    badgeContent={dueCount}
-                    max={99}
-                    sx={{ '& .MuiBadge-badge': { bgcolor: 'var(--c-late)', color: 'var(--c-onmain)', fontSize: 10, height: 16, minWidth: 16, px: 0.5, } }}
-                  >
-                    <NotificationsNoneRoundedIcon sx={{ fontSize: 19 }} />
-                  </Badge>
-                </IconButton>
-              </Tooltip>
-            ) : null}
+            <NotificationBell dueCount={dueCount} showReminders={showReminders} />
             <Button
               color="inherit"
               aria-haspopup="menu"

@@ -11,12 +11,14 @@ from app.auth.dependencies import client_ip, require_permission
 from app.common.responses import ApiResponse, error_responses
 from app.core.database import get_db
 from app.leads.history import user_names
-from app.leads.import_service import import_leads_from_file
+from app.leads.import_service import check_import_file, import_leads_from_file, parse_choices, preview_import
 from app.leads.models import Lead
 from app.leads.schemas import (
     CreateLeadCallRequest,
     CreateLeadRequest,
+    ImportCheck,
     ImportLeadsResult,
+    ImportPreview,
     LeadActivityList,
     LeadAssigneeList,
     LeadCallList,
@@ -94,6 +96,7 @@ def post_lead(
         "A business owner sees every lead in their company. A super admin sees every company. "
         "Dates are Indian calendar days. due picks open leads that are late, due today, upcoming or without a date. "
         "sort=followup puts the earliest follow-up first. deleted lists removed leads and needs leads.delete. "
+        "waiting lists open leads that no salesperson of their project has yet. "
         "Results are paginated."
     ),
     responses=error_responses(401, 403, 422),
@@ -116,6 +119,7 @@ def get_leads(
     followup_to: date | None = Query(default=None),
     sort: Literal["newest", "followup", "updated", "priority", "name"] = Query(default="newest"),
     deleted: bool = Query(default=False),
+    waiting: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> ApiResponse[LeadListData]:
@@ -138,6 +142,7 @@ def get_leads(
             followup_to=followup_to,
             sort=sort,
             deleted=deleted,
+            waiting=waiting,
         ),
         limit=limit,
         offset=offset,
@@ -199,6 +204,54 @@ def get_assignees(
 
 
 @router.post(
+    "/import/check",
+    response_model=ApiResponse[ImportCheck],
+    summary="Look at a file before importing it",
+    description="Saves nothing. Says which columns are known and suggests something for the others.",
+    responses=error_responses(401, 403, 422),
+)
+def post_check_import(
+    project_id: uuid.UUID = Form(...),
+    file: UploadFile = File(...),
+    actor: User = Depends(require_permission("leads.create")),
+    db: Session = Depends(get_db),
+) -> ApiResponse[ImportCheck]:
+    found = check_import_file(
+        db, actor=actor, project_id=project_id, file_bytes=file.file.read(), filename=file.filename or "leads.xlsx"
+    )
+    return ApiResponse(data=found, message="Success")
+
+
+@router.post(
+    "/import/preview",
+    response_model=ApiResponse[ImportPreview],
+    summary="See what an import would do",
+    description="Takes the same form as the import and saves nothing.",
+    responses=error_responses(401, 403, 409, 422),
+)
+def post_preview_import(
+    project_id: uuid.UUID = Form(...),
+    file: UploadFile = File(...),
+    owner_ids: list[uuid.UUID] | None = Form(default=None),
+    share_in_turn: bool = Form(default=False),
+    columns: str | None = Form(default=None, max_length=50_000),
+    actor: User = Depends(require_permission("leads.create")),
+    db: Session = Depends(get_db),
+) -> ApiResponse[ImportPreview]:
+    found = preview_import(
+        db,
+        actor=actor,
+        project_id=project_id,
+        file_bytes=file.file.read(),
+        filename=file.filename or "leads.xlsx",
+        owner_ids=owner_ids or [],
+        share_in_turn=share_in_turn,
+        choices=parse_choices(columns),
+    )
+    return ApiResponse(data=found, message="Success")
+
+
+@router.post(
     "/import",
     response_model=ApiResponse[ImportLeadsResult],
     summary="Import leads from Excel or CSV",
@@ -206,11 +259,12 @@ def get_assignees(
         "Uploads an .xlsx or .csv file and creates leads for the given project. "
         "Columns are matched by header name to common lead fields and the project's Lead Fields. "
         "Repeated call-summary / follow-up columns are merged into Follow-up notes when that field exists. "
-        "Columns with data that match nothing stop the import with UNKNOWN_COLUMNS, "
-        "unless allow_unknown_columns is set. "
+        "Columns with data that match nothing stop the import with UNKNOWN_COLUMNS, unless `columns` "
+        "(JSON, one ImportColumnChoice each) says what to do: add a new field, put it into a field, or leave it out. "
         "Rows with a mobile that already exists in the company are skipped; when their enquiry date is newer, "
         "the existing lead gets an 'enquired again' note and a follow-up for today. "
-        "Leads belong to the caller, or are shared between owner_ids, longest wait first (needs leads.assign)."
+        "Leads belong to the caller, or are shared between owner_ids or, with share_in_turn, between everyone "
+        "on the project who is not on leave, longest wait first (needs leads.assign)."
     ),
     responses=error_responses(401, 403, 409, 422),
 )
@@ -219,7 +273,8 @@ def post_import_leads(
     project_id: uuid.UUID = Form(...),
     file: UploadFile = File(...),
     owner_ids: list[uuid.UUID] | None = Form(default=None),
-    allow_unknown_columns: bool = Form(default=False),
+    share_in_turn: bool = Form(default=False),
+    columns: str | None = Form(default=None, max_length=50_000),
     actor: User = Depends(require_permission("leads.create")),
     db: Session = Depends(get_db),
 ) -> ApiResponse[ImportLeadsResult]:
@@ -232,7 +287,8 @@ def post_import_leads(
         file_bytes=raw,
         filename=file.filename or "leads.xlsx",
         owner_ids=owner_ids or [],
-        allow_unknown_columns=allow_unknown_columns,
+        share_in_turn=share_in_turn,
+        choices=parse_choices(columns),
         ip_address=client_ip(request),
     )
     message = f"Imported {result.created} lead(s)."

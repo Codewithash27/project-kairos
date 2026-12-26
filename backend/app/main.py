@@ -25,9 +25,12 @@ from app.kpis.router import router as kpis_router
 from app.lead_fields.router import router as lead_fields_router
 from app.leads.router import router as leads_router
 from app.message_templates.router import router as message_templates_router
+from app.notifications.router import router as notifications_router
 from app.permissions.router import router as permissions_router
 from app.pipeline.router import router as pipeline_router
 from app.projects.router import router as projects_router
+from app.public_forms.router import public_router as public_forms_router
+from app.public_forms.router import router as project_forms_router
 from app.reports.router import router as reports_router
 from app.roles.router import router as roles_router
 from app.team.router import router as team_router
@@ -239,6 +242,9 @@ def create_app() -> FastAPI:
     app.include_router(lead_fields_router, prefix="/api/v1/lead-fields", tags=["Lead Fields"])
     app.include_router(pipeline_router, prefix="/api/v1/pipeline-stages", tags=["Pipeline"])
     app.include_router(projects_router, prefix="/api/v1/projects", tags=["Projects"])
+    app.include_router(project_forms_router, prefix="/api/v1/projects", tags=["Website Forms"])
+    app.include_router(public_forms_router, prefix="/api/v1/public/forms", tags=["Website Forms"])
+    app.include_router(notifications_router, prefix="/api/v1/notifications", tags=["Notifications"])
     app.include_router(team_router, prefix="/api/v1/team", tags=["Team"])
     app.include_router(roles_router, prefix="/api/v1/roles", tags=["Roles"])
     app.include_router(permissions_router, prefix="/api/v1/permissions", tags=["Permissions"])

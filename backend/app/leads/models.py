@@ -87,6 +87,12 @@ class Lead(Base):
         Index("ix_leads_next_followup_at", "next_followup_at"),
         Index("ix_leads_created_at", "created_at"),
         Index("ix_leads_company_won_at", "company_id", "won_at"),
+        Index(
+            "ix_leads_company_owner_since",
+            "company_id",
+            "owner_since",
+            postgresql_where=text("late_told_at IS NULL AND owner_since IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -125,6 +131,10 @@ class Lead(Base):
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
+    # When the present owner got the lead. Empty on leads from before late calls were watched.
+    owner_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The team lead was told that nobody has called yet.
+    late_told_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="RESTRICT"),

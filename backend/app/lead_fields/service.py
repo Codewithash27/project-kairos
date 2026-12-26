@@ -86,7 +86,7 @@ def _require(user: User, permission: str) -> None:
         raise _forbidden()
 
 
-def _accessible_project(db: Session, actor: User, project_id: uuid.UUID, *, manage: bool = True) -> Project:
+def accessible_project(db: Session, actor: User, project_id: uuid.UUID, *, manage: bool = True) -> Project:
     # Anyone who works with leads can read the fields (to fill the lead form); changing them needs lead_fields.manage.
     _require(actor, "lead_fields.manage" if manage else "leads.read")
     project = db.get(Project, project_id)
@@ -197,7 +197,7 @@ def _value_present(value: Any) -> bool:
 
 
 def list_fields(db: Session, actor: User, project_id: uuid.UUID) -> LeadFieldListData:
-    project = _accessible_project(db, actor, project_id, manage=False)
+    project = accessible_project(db, actor, project_id, manage=False)
     fields = list(
         db.scalars(
             select(LeadField)
@@ -220,8 +220,10 @@ def create_field(
     actor: User,
     payload: CreateLeadFieldRequest,
     ip_address: str | None,
+    *,
+    commit: bool = True,
 ) -> LeadField:
-    project = _accessible_project(db, actor, payload.project_id)
+    project = accessible_project(db, actor, payload.project_id)
     _assert_label_available(db, project.id, payload.label)
     max_order = db.scalar(
         select(func.coalesce(func.max(LeadField.sort_order), 0)).where(LeadField.project_id == project.id)
@@ -256,8 +258,9 @@ def create_field(
         context={"project_id": str(project.id), "key": field.key, "label": field.label},
         ip_address=ip_address,
     )
-    db.commit()
-    db.refresh(field)
+    if commit:
+        db.commit()
+        db.refresh(field)
     log_event(logger, "lead_field_created", actor_id=str(actor.id), field_id=str(field.id))
     return field
 
@@ -275,7 +278,7 @@ def update_field(
     field = db.get(LeadField, field_id)
     if field is None:
         raise _not_found()
-    _accessible_project(db, actor, field.project_id)
+    accessible_project(db, actor, field.project_id)
     counts = _leads_with_data_counts(db, field.project_id, [field.key])
     used = counts.get(field.key, 0)
 
@@ -336,7 +339,7 @@ def delete_field(
     field = db.get(LeadField, field_id)
     if field is None:
         raise _not_found()
-    project = _accessible_project(db, actor, field.project_id)
+    project = accessible_project(db, actor, field.project_id)
     counts = _leads_with_data_counts(db, field.project_id, [field.key])
     used = counts.get(field.key, 0)
     if used > 0:
@@ -373,7 +376,7 @@ def reorder_fields(
     payload: ReorderLeadFieldsRequest,
     ip_address: str | None,
 ) -> LeadFieldListData:
-    project = _accessible_project(db, actor, payload.project_id)
+    project = accessible_project(db, actor, payload.project_id)
     existing = list(db.scalars(select(LeadField).where(LeadField.project_id == project.id)).all())
     by_id = {field.id: field for field in existing}
     if set(payload.field_ids) != set(by_id):

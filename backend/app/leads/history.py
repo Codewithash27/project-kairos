@@ -12,6 +12,7 @@ from app.audit.models import AuditLog
 from app.audit.service import record_audit
 from app.leads.models import Lead
 from app.leads.outcome import IST
+from app.notifications.service import MOVED, lead_name, notify
 from app.users.models import User
 
 _STATUS_LABELS = {"in_progress": "In Progress"}
@@ -61,9 +62,12 @@ def hand_over_leads(
 ) -> None:
     """Give leads to another person and write it in every lead's own history."""
     names = user_names(db, {lead.owner_id for lead in leads} | {to_owner_id})
+    if leads and to_owner_id != actor_id:
+        text = f"{lead_name(leads[0])} is yours now." if len(leads) == 1 else f"{len(leads)} leads are yours now."
+        notify(db, user_id=to_owner_id, kind=MOVED, text=text, lead=leads[0] if len(leads) == 1 else None)
     for lead in leads:
         change = owner_change(names, lead.owner_id, to_owner_id)
-        lead.owner_id = to_owner_id
+        set_owner(lead, to_owner_id, now)
         lead.updated_at = now
         record_audit(
             db,
@@ -74,6 +78,13 @@ def hand_over_leads(
             context={"fields": ["owner_id"], "changes": {"owner_id": change}, "owner_id": str(to_owner_id)},
             ip_address=ip_address,
         )
+
+
+def set_owner(lead: Lead, owner_id: uuid.UUID, now: datetime) -> None:
+    """The new person gets the full time for the first call."""
+    lead.owner_id = owner_id
+    lead.owner_since = now
+    lead.late_told_at = None
 
 
 def share_leads(
@@ -156,6 +167,8 @@ def activity_message(action: str, context: dict[str, Any] | None, names: dict[uu
         summary = str(ctx.get("summary") or "").strip()
         return f"{outcome}: {summary}" if summary and summary.lower() != outcome.lower() else outcome
     if action == "lead_created":
+        if ctx.get("from_website"):
+            return "Lead came in through the website form"
         return "Lead imported from a file" if ctx.get("imported") else "Lead created and assigned"
     if action == "lead_deleted":
         return "Lead deleted"

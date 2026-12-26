@@ -3,7 +3,18 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
@@ -31,6 +42,8 @@ class Company(Base):
     gst_number: Mapped[str | None] = mapped_column(String(30), nullable=True)
     remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
     followup_plan: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # Working hours until the business owner hears that a new lead was not called. Empty: never.
+    late_call_hours: Mapped[int | None] = mapped_column(Integer, nullable=True, server_default=text("4"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
@@ -54,6 +67,9 @@ class Project(Base):
     template: Mapped[str] = mapped_column(String(40), nullable=False)
     description: Mapped[str] = mapped_column(String(500), nullable=False, server_default=text("''"))
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'active'"))
+    # The address of the website form. It is kept while the form is off, so the same link works again.
+    form_key: Mapped[str | None] = mapped_column(String(40), nullable=True, unique=True)
+    form_is_on: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

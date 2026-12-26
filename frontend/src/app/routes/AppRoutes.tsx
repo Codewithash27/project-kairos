@@ -12,6 +12,7 @@ import { ReportsPage } from '../../reports/pages/ReportsPage'
 import { PipelinePage } from '../../pipeline/pages/PipelinePage'
 import { ProjectsPage } from '../../projects/pages/ProjectsPage'
 import { RemindersPage } from '../../reminders/pages/RemindersPage'
+import { PublicFormPage } from '../../public-form/pages/PublicFormPage'
 import { RolesPage } from '../../roles/pages/RolesPage'
 import { TeamPage } from '../../team/pages/TeamPage'
 import { TemplatesPage } from '../../templates/pages/TemplatesPage'
@@ -52,6 +53,7 @@ export function AppRoutes() {
   return (
     <Routes>
       <Route path="/" element={<RootRedirect />} />
+      <Route path="/form/:key" element={<PublicFormPage />} />
       <Route element={<AuthLayout />}>
         <Route path="/login" element={<GuestRoute><LoginPage /></GuestRoute>} />
         <Route path="/register" element={<GuestRoute><RegisterPage /></GuestRoute>} />

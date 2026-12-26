@@ -99,7 +99,8 @@ async function request<T>(
   if (body !== undefined && !formData) {
     headers['Content-Type'] = 'application/json'
   }
-  if (method !== 'GET' && method !== 'HEAD') {
+  // The website form runs inside other sites and has no session.
+  if (method !== 'GET' && method !== 'HEAD' && !path.startsWith('/api/v1/public/')) {
     if (!csrfToken) {
       await ensureCsrf()
     }
