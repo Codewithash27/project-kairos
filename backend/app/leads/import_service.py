@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import re
@@ -43,6 +44,7 @@ from app.leads.import_files import (
     parse_decimal,
     read_rows,
     shortened_number,
+    shown_cell,
 )
 from app.leads.models import Lead
 from app.leads.outcome import IST
@@ -54,6 +56,7 @@ from app.leads.schemas import (
     ImportLeadError,
     ImportLeadsResult,
     ImportPreview,
+    ImportPreviewColumn,
     ImportPreviewRow,
     ImportRepeatEnquiry,
     LeadPriority,
@@ -70,7 +73,19 @@ from app.users.models import User
 
 logger = logging.getLogger("app.leads.import")
 
-PREVIEW_ROWS = 5
+_PRIORITY_LABELS = {"high": "Hot", "medium": "Warm", "low": "Cold"}
+
+
+@dataclasses.dataclass
+class ImportRun:
+    result: ImportLeadsResult
+    # The new leads, each with its row in the file.
+    saved: list[tuple[int, Lead]]
+    # All of them. The result carries only the first ones.
+    errors: list[ImportLeadError]
+    plan: ColumnPlan
+    rows: list[tuple[int, tuple[object, ...]]]
+
 
 _STATUS_ALIASES = {
     "followup": "in_progress",
@@ -274,7 +289,7 @@ def import_leads_from_file(
     share_in_turn: bool = False,
     choices: list[ImportColumnChoice] | None = None,
 ) -> ImportLeadsResult:
-    result, _saved = _import_rows(
+    run = _import_rows(
         db,
         actor=actor,
         project_id=project_id,
@@ -285,7 +300,7 @@ def import_leads_from_file(
         share_in_turn=share_in_turn,
         choices=choices or [],
     )
-    return result
+    return run.result
 
 
 def preview_import(
@@ -306,7 +321,7 @@ def preview_import(
         ) as trial:
             person = trial.get(User, actor.id)
             assert person is not None
-            result, saved = _import_rows(
+            run = _import_rows(
                 trial,
                 actor=person,
                 project_id=project_id,
@@ -317,59 +332,74 @@ def preview_import(
                 share_in_turn=share_in_turn,
                 choices=choices,
             )
-            return _describe(trial, project_id, result, saved, choices)
+            return _describe(trial, project_id, run, choices)
     finally:
         db.rollback()
 
 
-def _describe(
-    db: Session,
-    project_id: uuid.UUID,
-    result: ImportLeadsResult,
-    saved: list[tuple[int, Lead]],
-    choices: list[ImportColumnChoice],
-) -> ImportPreview:
-    names = user_names(db, {lead.owner_id for _row, lead in saved})
-    fields = active_fields_for_project(db, project_id)
-    shares = Counter(names.get(lead.owner_id, "") for _row, lead in saved)
+def _describe(db: Session, project_id: uuid.UUID, run: ImportRun, choices: list[ImportColumnChoice]) -> ImportPreview:
+    """Every row of the file as a line of a table, with what happens to it."""
+    plan = run.plan
+    fields = {field.key: field for field in active_fields_for_project(db, project_id)}
+    new_at = {choice.index for choice in choices if choice.action == "new"}
+    labels = {index: TARGET_LABELS.get(key, "Call notes") for index, key in plan.common.items()}
+    labels |= {index: fields[key].label for index, key in plan.extra.items() if key in fields}
+    labels |= dict.fromkeys(plan.notes, "Call notes")
+    # Name and mobile first, so they stay in sight. The others keep the order of the file.
+    first = [index for key in ("full_name", "mobile") for index, target in plan.common.items() if target == key]
+    order = first + [index for index in sorted(labels) if index not in first]
+
+    leads = dict(run.saved)
+    names = user_names(db, {lead.owner_id for lead in leads.values()})
+    errors = {error.row: error.message for error in run.errors}
+    repeats = {repeat.row: repeat for repeat in run.result.repeat_enquiries}
+    lines: list[ImportPreviewRow] = []
+    for row, cells in run.rows[:MAX_ROWS]:
+        lead, repeat = leads.get(row), repeats.get(row)
+        texts = [shown_cell(cells[index]) if index < len(cells) else "" for index in order]
+        if lead is not None:
+            result, note, owner = "new", "", names.get(lead.owner_id, "")
+            texts = [_as_saved(lead, plan, index, text) for index, text in zip(order, texts, strict=True)]
+        elif repeat is not None:
+            result, note, owner = "repeat", f"Already {repeat.lead_number}. Asked again.", repeat.owner_name
+        elif row in errors:
+            result, note, owner = "left_out", errors[row], ""
+        else:
+            continue
+        lines.append(ImportPreviewRow(row=row, result=result, note=note, owner_name=owner, cells=texts))
     return ImportPreview(
-        created=result.created,
-        skipped=result.skipped,
-        errors=result.errors,
-        repeat_enquiries=result.repeat_enquiries,
-        rows=[
-            ImportPreviewRow(
-                row=row,
-                name=lead.full_name,
-                mobile=lead.mobile,
-                owner_name=names.get(lead.owner_id, ""),
-                values=_filled_values(lead, fields),
-            )
-            for row, lead in saved[:PREVIEW_ROWS]
+        created=run.result.created,
+        skipped=run.result.skipped,
+        repeated=len(repeats),
+        columns=[
+            ImportPreviewColumn(label=labels[index], file_name=plan.names[index], is_new=index in new_at)
+            for index in order
         ],
-        new_fields=[choice.label or "" for choice in choices if choice.action == "new"],
-        ignored_columns=result.ignored_columns,
-        shares=shares.most_common(),
+        rows=lines,
+        ignored_columns=run.result.ignored_columns,
     )
 
 
-def _filled_values(lead: Lead, fields: list[LeadField]) -> list[tuple[str, str]]:
-    plain = [
-        (label, getattr(lead, key))
-        for key, label in TARGET_LABELS.items()
-        if key not in ("full_name", "mobile", "status", "priority", "next_followup_at")
-    ]
-    own = [(field.label, (lead.extra_values or {}).get(field.key)) for field in fields]
-    return [
-        (label, ", ".join(map(str, value)) if isinstance(value, list) else _shown(value))
-        for label, value in [*plain, *own]
-        if value not in (None, "", [])
-    ]
-
-
-def _shown(value: object) -> str:
+def _as_saved(lead: Lead, plan: ColumnPlan, index: int, text: str) -> str:
+    """The value the lead really got: a date that could not be read shows as empty here, not as a surprise later."""
+    if index in plan.extra:
+        value = (lead.extra_values or {}).get(plan.extra[index])
+    elif index in plan.common:
+        value = getattr(lead, plan.common[index])
+    else:
+        return text
+    if value is None or not text:
+        return ""
+    if plan.common.get(index) == "priority":
+        return _PRIORITY_LABELS.get(str(value), str(value))
+    if plan.common.get(index) == "status":
+        return str(value).replace("_", " ").title()
+    if isinstance(value, list):
+        return ", ".join(map(str, value))
     if isinstance(value, Decimal):
         return f"{value.normalize():f}"
+    if isinstance(value, datetime):
+        value = value.astimezone(IST)
     return value.strftime("%d %b %Y") if isinstance(value, date) else str(value)
 
 
@@ -384,8 +414,7 @@ def _import_rows(
     owner_ids: list[uuid.UUID],
     share_in_turn: bool,
     choices: list[ImportColumnChoice],
-) -> tuple[ImportLeadsResult, list[tuple[int, Lead]]]:
-    """Returns the leads that were saved too, each with its row."""
+) -> ImportRun:
     project = db.get(Project, project_id)
     if project is None:
         raise AppError(ErrorCode.VALIDATION_ERROR, "Choose a project.", 422)
@@ -638,4 +667,4 @@ def _import_rows(
         ignored_columns=ignored_columns,
         headers_seen=[name for name in plan.names if name],
     )
-    return result, saved
+    return ImportRun(result=result, saved=saved, errors=errors, plan=plan, rows=rows)

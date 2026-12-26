@@ -1,11 +1,13 @@
 """The import suggests what to do with columns it does not know."""
 
 import json
+from datetime import datetime
 
 from app.core.database import SessionLocal
 from app.lead_fields import service as field_service
 from app.lead_fields.models import LeadField
 from app.leads import import_service
+from app.leads.import_files import shown_cell
 from app.leads.models import Lead
 from sqlalchemy import select
 
@@ -202,3 +204,9 @@ async def test_phone_no_is_known_without_asking(client):
     await world.as_owner()
     check = await _check(world, "Name,Phone No\nMeera,9876500001\nWrong,12\n")
     assert (check["matched"], check["columns"]) == (["Name", "Phone No"], [])
+
+
+def test_excel_dates_are_shown_as_dates():
+    assert shown_cell(datetime(2026, 12, 26)) == "26 Dec 2026"
+    assert shown_cell(datetime(2026, 12, 26, 15, 30)) == "2026-12-26 15:30"
+    assert (shown_cell("  40   lakh "), shown_cell(None), shown_cell(9833041201.0)) == ("40 lakh", "", "9833041201")

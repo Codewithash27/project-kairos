@@ -16,6 +16,7 @@ from app.leads.import_files import (
     is_blank,
     parse_datetime,
     parse_decimal,
+    shown_cell,
 )
 from app.leads.schemas import ImportColumn, ImportFieldTarget, ImportSuggestion
 
@@ -432,7 +433,7 @@ def suggest_columns(
             ImportColumn(
                 index=index,
                 name=name or f"Column {column_letter(index)}",
-                samples=[text[:60] for text in distinct_values(values)[:3]],
+                samples=[text[:60] for text in dict.fromkeys(map(shown_cell, values)) if text][:3],
                 filled=len(values),
                 field_types=types,
                 suggestion=ImportSuggestion(

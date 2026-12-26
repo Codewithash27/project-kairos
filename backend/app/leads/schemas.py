@@ -301,11 +301,18 @@ class ImportColumnChoice(BaseModel):
 
 class ImportPreviewRow(BaseModel):
     row: int
-    name: str
-    mobile: str
+    result: Literal["new", "repeat", "left_out"]
+    # Why it is left out, or which lead it belongs to.
+    note: str
     owner_name: str
-    # Label and value of the other filled fields.
-    values: list[tuple[str, str]]
+    # One text per column.
+    cells: list[str]
+
+
+class ImportPreviewColumn(BaseModel):
+    label: str
+    file_name: str
+    is_new: bool
 
 
 class ImportPreview(BaseModel):
@@ -313,12 +320,10 @@ class ImportPreview(BaseModel):
 
     created: int
     skipped: int
-    errors: list[ImportLeadError]
-    repeat_enquiries: list["ImportRepeatEnquiry"]
+    repeated: int
+    columns: list[ImportPreviewColumn]
     rows: list[ImportPreviewRow]
-    new_fields: list[str]
     ignored_columns: list[str]
-    shares: list[tuple[str, int]]
 
 
 class ImportRepeatEnquiry(BaseModel):

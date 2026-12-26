@@ -353,25 +353,36 @@ async def test_preview_says_what_the_import_then_does(client):
     )
     before = _run(select(func.count()).select_from(Notification))
     seen = await _file(world, "/leads/import/preview", text, columns=columns, share_in_turn="true")
-    assert (seen["created"], seen["skipped"], seen["new_fields"]) == (3, 3, ["Budget Range"])
-    assert sorted(count for _name, count in seen["shares"]) == [1, 2]
-    assert [error["message"] for error in seen["errors"]] == [
-        "Same number as row 2.",
-        f"Already saved as {known['lead_number']}, with fix-owner.",
-        "Name and phone are required.",
+    assert (seen["created"], seen["skipped"], seen["repeated"]) == (3, 3, 0)
+    assert [(column["label"], column["is_new"]) for column in seen["columns"]] == [
+        ("Name", False),
+        ("Mobile", False),
+        ("Budget Range", True),
+        ("Expected value", False),
     ]
-    assert seen["rows"][0]["name"] == "One"
-    assert dict(seen["rows"][0]["values"])["Budget Range"] == "40 lakh"
-    assert dict(seen["rows"][0]["values"])["Expected value"] == "2500"
+    assert [(row["row"], row["result"], row["note"]) for row in seen["rows"]] == [
+        (2, "new", ""),
+        (3, "new", ""),
+        (4, "new", ""),
+        (5, "left_out", "Same number as row 2."),
+        (6, "left_out", f"Already saved as {known['lead_number']}, with fix-owner."),
+        (7, "left_out", "Name and phone are required."),
+    ]
+    assert seen["rows"][0]["cells"] == ["One", "9876500001", "40 lakh", "2500"]
+    assert seen["rows"][5]["cells"] == ["No Phone", "", "", ""]
     # Nothing stayed behind.
     assert _lead_total() == 1
     assert _run(select(func.count()).select_from(LeadField))[0][0] == 0
     assert _run(select(func.count()).select_from(Notification)) == before
 
     done = await _file(world, "/leads/import", text, columns=columns, share_in_turn="true")
-    assert (done["created"], done["skipped"], done["errors"]) == (3, 3, seen["errors"])
+    assert (done["created"], done["skipped"]) == (3, 3)
+    assert [(error["row"], error["message"]) for error in done["errors"]] == [
+        (row["row"], row["note"]) for row in seen["rows"] if row["result"] == "left_out"
+    ]
     names = {world.reps[0]: "fix-rep0", world.reps[1]: "fix-rep1"}
-    assert [row["owner_name"] for row in seen["rows"]] == [names[_owner_named(row["name"])] for row in seen["rows"]]
+    new = [row for row in seen["rows"] if row["result"] == "new"]
+    assert [row["owner_name"] for row in new] == [names[_owner_named(row["cells"][0])] for row in new]
 
 
 async def test_preview_needs_the_same_rights(client):
@@ -382,3 +393,18 @@ async def test_preview_needs_the_same_rights(client):
         file = {"file": ("leads.csv", b"Name,Mobile\nA B,9876500001\n")}
         assert (await world.send("POST", path, data=form, files=file)).status_code == 403
     assert _lead_total() == 0
+
+
+async def test_preview_shows_what_would_be_saved_and_who_asked_again(client):
+    world = World(client)
+    await world.as_owner()
+    lead = await world.lead("9876500009", "Known", enquiry_date=(_today() - timedelta(days=5)).isoformat())
+    text = f"Mobile,Name,Enquiry Date,Priority\n9876500001,One,not a date,hot\n9876500009,Known,{_today():%d/%m/%Y},\n"
+    seen = await _file(world, "/leads/import/preview", text)
+    assert [column["label"] for column in seen["columns"]] == ["Name", "Mobile", "Enquiry date", "Priority"]
+    first, second = seen["rows"]
+    # A date nobody can read would not be saved, so it is not shown as if it were.
+    assert first["cells"][:2] == ["One", "9876500001"] and first["cells"][2] != "not a date"
+    assert first["cells"][3] == "Hot"
+    assert (second["result"], second["note"]) == ("repeat", f"Already {lead['lead_number']}. Asked again.")
+    assert (seen["created"], seen["skipped"], seen["repeated"]) == (1, 0, 1)

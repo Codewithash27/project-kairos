@@ -6,7 +6,7 @@ import csv
 import io
 import re
 from collections.abc import Iterator
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 
 from openpyxl import load_workbook
@@ -37,6 +37,15 @@ def cell_text(value: object) -> str | None:
         return str(value)
     text = str(value).strip()
     return text or None
+
+
+def shown_cell(value: object) -> str:
+    """The cell as a person reads it. Excel keeps a plain date as midnight of that day."""
+    if isinstance(value, datetime) and value.time() == time.min:
+        value = value.date()
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value.strftime("%d %b %Y")
+    return " ".join((cell_text(value) or "").split())
 
 
 def cell_phone(value: object) -> str | None:

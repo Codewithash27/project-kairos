@@ -1,4 +1,5 @@
 import AccessAlarmOutlinedIcon from '@mui/icons-material/AccessAlarmOutlined'
+import AttachFileRoundedIcon from '@mui/icons-material/AttachFileRounded'
 import ArrowForwardRoundedIcon from '@mui/icons-material/ArrowForwardRounded'
 import ArrowUpwardRoundedIcon from '@mui/icons-material/ArrowUpwardRounded'
 import CheckRoundedIcon from '@mui/icons-material/CheckRounded'
@@ -26,9 +27,12 @@ import { keyframes, useTheme } from '@mui/material/styles'
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { api } from '../services/api/client'
+import { IMPORT_FILES } from '../leads/import-api'
 import { useAuth } from '../store/auth-context'
 import { deepShadow, serif } from '../theme/theme'
 import { KaiDesk, KaiFigure } from './Kai'
+import { KaiBubble, UserBubble } from './KaiBubble'
+import { KaiImport, type Turn } from './KaiImport'
 
 type Message = { role: 'user' | 'assistant'; content: string; at: Date; error?: boolean; question?: string }
 type Status = { enabled: boolean; online: boolean }
@@ -147,9 +151,9 @@ function AssistantMessage({ message, onRetry }: { message: Message; onRetry: (q:
           </IconButton>
         </Tooltip>
       </Stack>
-      <Box sx={{ fontSize: 14, lineHeight: 1.6, color: INK, bgcolor: 'var(--c-raise)', borderRadius: '4px 14px 14px 14px', px: 1.75, py: 1.5, wordBreak: 'break-word' }}>
+      <KaiBubble>
         <Rich text={message.content} />
-      </Box>
+      </KaiBubble>
     </Box>
   )
 }
@@ -194,6 +198,10 @@ export function AiAssistant() {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [file, setFile] = useState<File | null>(null)
+  const [wide, setWide] = useState(false)
+  const canImport = Boolean(user?.permissions.includes('leads.create'))
+  const fileRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
@@ -233,6 +241,32 @@ export function AiAssistant() {
   }, [])
 
   if (!allowed || !status?.enabled) return null
+
+  function attach(chosen: File) {
+    setMessages((prev) => [...prev, { role: 'user', content: chosen.name, at: new Date() }])
+    setFile(chosen)
+  }
+
+  function endImport(turns: Turn[], content: string, failed?: boolean) {
+    const at = new Date()
+    setFile(null)
+    setWide(false)
+    setMessages((prev) => [
+      ...prev,
+      ...turns.flatMap(({ question, answer }): Message[] => [
+        { role: 'assistant', content: question, at },
+        { role: 'user', content: answer, at },
+      ]),
+      { role: 'assistant', content, at, error: failed },
+    ])
+  }
+
+  function startAgain() {
+    setMessages([])
+    setFile(null)
+    setWide(false)
+  }
+
   const online = status.online
   const started = messages.length > 0
   const firstName = user?.full_name?.split(' ')[0]
@@ -261,7 +295,7 @@ export function AiAssistant() {
 
   return (
     <>
-      <Fade in={open} unmountOnExit timeout={{ enter: 160, exit: 120 }}>
+      <Fade in={open} unmountOnExit={!file} timeout={{ enter: 160, exit: 120 }}>
         <Paper
           role="dialog"
           aria-label="Kai, the assistant"
@@ -272,9 +306,9 @@ export function AiAssistant() {
             right: phone ? 0 : 24,
             left: phone ? 0 : 'auto',
             bottom: phone ? 0 : 24,
-            width: phone ? '100%' : 420,
+            width: phone ? '100%' : wide ? 'min(720px, calc(100vw - 48px))' : 420,
             height: phone ? '88dvh' : `min(${started ? 640 : 570}px, calc(100dvh - 48px))`,
-            transition: 'height .28s cubic-bezier(0.22, 1, 0.36, 1)',
+            transition: 'height .28s cubic-bezier(0.22, 1, 0.36, 1), width .28s cubic-bezier(0.22, 1, 0.36, 1)',
             display: 'flex',
             flexDirection: 'column',
             border: '1px solid var(--c-line)',
@@ -329,7 +363,7 @@ export function AiAssistant() {
             <Stack direction="row" spacing={0.5} sx={{ position: 'absolute', top: 10, right: 10 }}>
               {started && (
                 <Tooltip title="New conversation">
-                  <IconButton size="small" aria-label="New conversation" onClick={() => setMessages([])} sx={onPicture}>
+                  <IconButton size="small" aria-label="New conversation" onClick={startAgain} sx={onPicture}>
                     <EditNoteRoundedIcon fontSize="small" />
                   </IconButton>
                 </Tooltip>
@@ -384,30 +418,22 @@ export function AiAssistant() {
             )}
             {messages.map((m, i) =>
               m.role === 'user' ? (
-                <Stack key={i} alignItems="flex-end">
-                  <Box
-                    sx={{
-                      maxWidth: '85%',
-                      bgcolor: 'var(--c-track)',
-                      color: 'var(--c-ink)',
-                      px: 1.5,
-                      py: 1,
-                      borderRadius: '12px 12px 4px 12px',
-                      fontSize: 14,
-                      lineHeight: 1.5,
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    {m.content}
-                  </Box>
-                  <Typography sx={{ fontSize: 11, color: MUTED, mt: 0.5 }}>{time(m.at)}</Typography>
-                </Stack>
+                <UserBubble key={i} time={time(m.at)}>
+                  {m.content}
+                </UserBubble>
               ) : (
                 <AssistantMessage key={i} message={m} onRetry={(q) => void send(q)} />
               ),
             )}
             {busy && <Working />}
+            {file ? (
+              <KaiImport
+                file={file}
+                canAssign={Boolean(user?.permissions.includes('leads.assign'))}
+                onWide={setWide}
+                onEnd={endImport}
+              />
+            ) : null}
           </Stack>
 
           {/* Composer */}
@@ -424,13 +450,41 @@ export function AiAssistant() {
                 gap: 1,
                 border: '1px solid var(--c-line)',
                 borderRadius: 2.5,
-                pl: 1.5,
+                pl: canImport ? 0.75 : 1.5,
                 pr: 0.75,
                 py: 0.75,
                 transition: 'border-color .15s, box-shadow .15s',
                 '&:focus-within': { borderColor: 'primary.main', boxShadow: '0 0 0 3px color-mix(in srgb, var(--c-main) 25%, transparent)' },
               }}
             >
+              {canImport ? (
+                <>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    aria-label="Excel or CSV file for Kai"
+                    accept={IMPORT_FILES}
+                    hidden
+                    onChange={(e) => {
+                      const chosen = e.target.files?.[0]
+                      e.target.value = ''
+                      if (chosen) attach(chosen)
+                    }}
+                  />
+                  <Tooltip title="Import leads from Excel">
+                    <span>
+                      <IconButton
+                        aria-label="Import leads from Excel"
+                        disabled={busy || Boolean(file)}
+                        onClick={() => fileRef.current?.click()}
+                        sx={{ width: 32, height: 32, color: MUTED }}
+                      >
+                        <AttachFileRoundedIcon sx={{ fontSize: 19 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </>
+              ) : null}
               <InputBase
                 inputRef={inputRef}
                 multiline
@@ -443,8 +497,8 @@ export function AiAssistant() {
                     void send(input)
                   }
                 }}
-                placeholder={online ? 'Ask Kai a question' : 'Kai is unavailable right now'}
-                disabled={!online}
+                placeholder={file ? 'Finish or cancel the import first' : online ? 'Ask Kai a question' : 'Kai is unavailable right now'}
+                disabled={!online || Boolean(file)}
                 sx={{ flex: 1, fontSize: 14, py: 0.5 }}
                 inputProps={{ 'aria-label': 'Ask Kai' }}
               />
@@ -465,7 +519,9 @@ export function AiAssistant() {
               </IconButton>
             </Box>
             <Typography sx={{ fontSize: 11, color: 'var(--c-faint)', mt: 0.75, px: 0.5 }}>
-              Kai reads only the records you can see, and changes nothing.
+              {canImport
+                ? 'Kai reads only the records you can see. An Excel is saved only after you check it.'
+                : 'Kai reads only the records you can see, and changes nothing.'}
             </Typography>
           </Box>
         </Paper>

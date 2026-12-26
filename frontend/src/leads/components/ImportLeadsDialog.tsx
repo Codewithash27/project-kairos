@@ -12,6 +12,9 @@ import {
   LinearProgress,
   MenuItem,
   Stack,
+  Step,
+  StepLabel,
+  Stepper,
   TextField,
   Typography,
   useMediaQuery,
@@ -20,48 +23,21 @@ import { useTheme } from '@mui/material/styles'
 import { useEffect, useRef, useState } from 'react'
 
 import { ErrorAlert } from '../../components/common/ErrorAlert'
-import { FIELD_TYPE_OPTIONS, type LeadFieldType } from '../../lead-fields/types'
-import { ApiError } from '../../services/api/errors'
-import { api } from '../../services/api/client'
-
-type ColumnChoice = {
-  action: 'new' | 'use' | 'skip'
-  target: string | null
-  label: string | null
-  field_type: LeadFieldType
-}
-
-type UnknownColumn = {
-  index: number
-  name: string
-  samples: string[]
-  filled: number
-  field_types: LeadFieldType[]
-  suggestion: ColumnChoice
-}
-
-type ImportCheck = {
-  rows: number
-  is_cut: boolean
-  matched: string[]
-  columns: UnknownColumn[]
-  targets: { key: string; label: string; is_required: boolean }[]
-  can_add_fields: boolean
-}
-
-type ImportResult = {
-  created: number
-  skipped: number
-  errors: { row: number; message: string; name?: string | null }[]
-  repeat_enquiries: { row: number; lead_number: string; owner_name: string; is_closed: boolean }[]
-}
-
-type ImportPreview = ImportResult & {
-  rows: { row: number; name: string; mobile: string; owner_name: string; values: [string, string][] }[]
-  new_fields: string[]
-  ignored_columns: string[]
-  shares: [string, number][]
-}
+import {
+  checkImport,
+  IMPORT_FILES,
+  IN_TURN,
+  isUnnamed,
+  messageOf,
+  missingTargets,
+  previewImport,
+  runImport,
+  WITH_ME,
+  type ImportCheck,
+  type ImportResult,
+} from '../import-api'
+import { ImportColumns, type ColumnChoice } from './ImportColumns'
+import { ImportPreviewTable, type ImportPreview } from './ImportPreviewTable'
 
 type Props = {
   open: boolean
@@ -74,17 +50,7 @@ type Props = {
   onImported: (projectId: string, message: string) => void
 }
 
-const NEW = 'new'
-const SKIP = 'skip'
-const NOTES = 'notes'
-/** Two choices of "Give leads to" that are not a person. */
-const IN_TURN = '#turn'
-const WITH_ME = '#me'
 const boxSx = { border: '1px solid', borderColor: 'divider', borderRadius: 1, px: 1.5, py: 1 }
-
-function messageOf(error: unknown, fallback: string) {
-  return error instanceof ApiError ? error.message : fallback
-}
 
 export function ImportLeadsDialog(props: Props) {
   // A fresh window every time it opens.
@@ -92,35 +58,41 @@ export function ImportLeadsDialog(props: Props) {
 }
 
 function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }: Props) {
-  const phone = useMediaQuery(useTheme().breakpoints.down('sm'))
+  const [atColumns, setAtColumns] = useState(false)
+  const [preview, setPreview] = useState<ImportPreview | null>(null)
+  const phone = useMediaQuery(useTheme().breakpoints.down(preview ? 'md' : 'sm'))
   const input = useRef<HTMLInputElement | null>(null)
   const [projectId, setProjectId] = useState(startProjectId)
-  const [ownerIds, setOwnerIds] = useState<string[]>([assignees.length > 0 ? IN_TURN : WITH_ME])
+  const [chosenOwners, setOwnerIds] = useState<string[]>([])
+  // The people may arrive after the window opened, so the starting choice is worked out here.
+  const ownerIds = chosenOwners.length > 0 ? chosenOwners : [assignees.length > 0 ? IN_TURN : WITH_ME]
   const [file, setFile] = useState<File | null>(null)
   const [check, setCheck] = useState<ImportCheck | null>(null)
   const [choices, setChoices] = useState<Record<number, ColumnChoice>>({})
-  const [preview, setPreview] = useState<ImportPreview | null>(null)
   const [result, setResult] = useState<ImportResult | null>(null)
   const [error, setError] = useState('')
   const [importing, setImporting] = useState(false)
-  const checking = Boolean(file) && !check && !error
+  const step = preview ? 'preview' : atColumns ? 'columns' : 'file'
+  const steps = [
+    { key: 'file', label: 'File' },
+    // Nothing to ask when every column is known.
+    ...(check && check.columns.length === 0 ? [] : [{ key: 'columns', label: 'Columns' }]),
+    { key: 'preview', label: 'Preview' },
+  ]
+  const checking = Boolean(file && projectId) && !check && !error
 
   // Look at the file as soon as it is chosen, and again for another project.
   useEffect(() => {
     if (!file || !projectId) return
     let current = true
-    const body = new FormData()
-    body.append('project_id', projectId)
-    body.append('file', file)
-    api
-      .postForm<ImportCheck>('/api/v1/leads/import/check', body)
-      .then(({ data }) => {
+    checkImport(projectId, file)
+      .then((read) => {
         if (!current) return
-        setCheck(data)
-        setChoices(Object.fromEntries(data.columns.map((column) => [column.index, column.suggestion])))
+        setCheck(read.check)
+        setChoices(read.choices)
       })
       .catch((requestError) => {
-        if (current) setError(messageOf(requestError, 'Could not read this file. Check it and try again.'))
+        if (current) setError(messageOf(requestError))
       })
     return () => {
       current = false
@@ -130,6 +102,7 @@ function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }
   function startOver() {
     setCheck(null)
     setChoices({})
+    setAtColumns(false)
     setPreview(null)
     setResult(null)
     setError('')
@@ -138,10 +111,8 @@ function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }
   const change = (index: number, next: Partial<ColumnChoice>) =>
     setChoices((all) => ({ ...all, [index]: { ...all[index], ...next } }))
 
-  const chosen = Object.values(choices)
-  const taken = new Set(chosen.filter((choice) => choice.action === 'use').map((choice) => choice.target))
-  const missing = check?.targets.filter((target) => target.is_required && !taken.has(target.key)) ?? []
-  const unnamed = chosen.some((choice) => choice.action === 'new' && (choice.label ?? '').trim().length < 2)
+  const missing = missingTargets(check, choices)
+  const unnamed = Object.values(choices).some(isUnnamed)
 
   /** The special choices stand alone, people can be combined. */
   function changeOwners(next: string[]) {
@@ -151,38 +122,25 @@ function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }
     else setOwnerIds(next.filter((id) => id !== IN_TURN && id !== WITH_ME))
   }
 
-  function formBody(chosenFile: File) {
-    const body = new FormData()
-    body.append('project_id', projectId)
-    body.append('file', chosenFile)
-    if (ownerIds[0] === IN_TURN) body.append('share_in_turn', 'true')
-    else if (ownerIds[0] !== WITH_ME) for (const id of ownerIds) body.append('owner_ids', id)
-    body.append(
-      'columns',
-      JSON.stringify(Object.entries(choices).map(([index, choice]) => ({ index: Number(index), ...choice }))),
-    )
-    return body
-  }
-
   async function showPreview() {
     if (!file || !check) return
     setImporting(true)
     setError('')
     try {
-      setPreview((await api.postForm<ImportPreview>('/api/v1/leads/import/preview', formBody(file))).data)
+      setPreview(await previewImport({ file, projectId, ownerIds, choices }))
     } catch (requestError) {
-      setError(messageOf(requestError, 'Could not read this file. Check it and try again.'))
+      setError(messageOf(requestError))
     } finally {
       setImporting(false)
     }
   }
 
-  async function runImport() {
+  async function save() {
     if (!file || !check) return
     setImporting(true)
     setError('')
     try {
-      const { data, message } = await api.postForm<ImportResult>('/api/v1/leads/import', formBody(file))
+      const { data, message } = await runImport({ file, projectId, ownerIds, choices })
       if (data.errors.length === 0 && data.repeat_enquiries.length === 0) {
         onImported(projectId, message)
         onClose()
@@ -200,26 +158,74 @@ function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }
     }
   }
 
+  function back() {
+    setError('')
+    if (preview) setPreview(null)
+    else setAtColumns(false)
+  }
+
+  function next() {
+    setError('')
+    if (step === 'preview') void save()
+    else if (step === 'file' && check && check.columns.length > 0) setAtColumns(true)
+    else void showPreview()
+  }
+
   return (
-    <Dialog open disableEscapeKeyDown fullScreen={phone} fullWidth maxWidth={check?.columns.length || preview ? 'sm' : 'xs'}>
+    <Dialog open disableEscapeKeyDown fullScreen={phone} fullWidth maxWidth={step === 'preview' ? 'lg' : step === 'columns' ? 'sm' : 'xs'}>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, pr: 1, py: 1.5 }}>
         <Box component="span" sx={{ flex: 1 }}>
-          {preview ? 'Check before you import' : 'Import leads'}
+          Import leads
         </Box>
         <IconButton aria-label="Close" color="error" onClick={onClose} edge="end" size="small" disabled={importing}>
           <CloseOutlinedIcon fontSize="small" />
         </IconButton>
       </DialogTitle>
       <DialogContent sx={{ pt: 0.5, pb: 1.5 }}>
+        {result ? (
+          <Result result={result} />
+        ) : (
+          <Stepper
+            activeStep={steps.findIndex((item) => item.key === step)}
+            sx={{ maxWidth: 420, pt: 0.5, pb: 2.5, '& .MuiStepLabel-label': { fontSize: 13 } }}
+          >
+            {steps.map((item) => (
+              <Step key={item.key}>
+                <StepLabel>{item.label}</StepLabel>
+              </Step>
+            ))}
+          </Stepper>
+        )}
         {preview ? (
-          <Stack spacing={1.5} sx={{ pt: 0.5 }}>
-            <Preview preview={preview} />
+          <Stack spacing={1.5}>
+            <ImportPreviewTable preview={preview} />
             {error ? <ErrorAlert message={error} /> : null}
           </Stack>
         ) : null}
-        <Stack spacing={1.5} sx={{ pt: 0.5, display: preview ? 'none' : undefined }}>
+        {step === 'columns' ? (
+          <Stack spacing={1.5}>
+          {check && check.columns.length > 0 ? (
+            <ImportColumns
+              columns={check.columns}
+              choices={choices}
+              targets={check.targets}
+              canAddFields={check.can_add_fields}
+              disabled={importing}
+              onChange={change}
+            />
+          ) : null}
+          {missing.length > 0 ? (
+            <Alert severity="warning">
+              Choose which column holds the {missing.map((target) => target.label.toLowerCase()).join(' and the ')}. Every
+              lead needs both.
+            </Alert>
+          ) : null}
+            {error ? <ErrorAlert message={error} /> : null}
+          </Stack>
+        ) : null}
+        <Stack spacing={1.5} sx={{ display: step !== 'file' || result ? 'none' : undefined }}>
           <Typography variant="caption" color="text.secondary">
-            Excel or CSV, up to 500 rows. Column names can be anything, you see where each one goes before it is saved.
+            Excel or CSV, up to 500 rows.
           </Typography>
           <TextField
             select
@@ -289,7 +295,7 @@ function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }
             ref={input}
             type="file"
             aria-label="Excel or CSV file"
-            accept=".xlsx,.xlsm,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            accept={IMPORT_FILES}
             hidden
             onChange={(event) => {
               const next = event.target.files?.[0]
@@ -317,237 +323,69 @@ function OpenDialog({ projects, startProjectId, assignees, onClose, onImported }
           {error ? <ErrorAlert message={error} /> : null}
           {check ? (
             <Typography variant="body2">
-              {check.rows} {check.rows === 1 ? 'row' : 'rows'}
-              {check.is_cut ? ' (the file has more, only these are imported)' : ''}.{' '}
-              {check.matched.length > 0 ? (
-                <Typography component="span" variant="body2" color="text.secondary">
-                  Matched: {check.matched.join(', ')}.
-                </Typography>
-              ) : null}
+              {check.rows} {check.rows === 1 ? 'row' : 'rows'} found
+              {check.is_cut ? ' (the file has more, only these are imported)' : ''}.
             </Typography>
           ) : null}
-          {check && check.columns.length > 0 ? (
-            <Box>
-              <Typography variant="body2" fontWeight={600}>
-                {check.columns.length === 1 ? '1 column needs' : `${check.columns.length} columns need`} your OK
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                Change what does not fit.
-              </Typography>
-              <Stack spacing={1} sx={{ mt: 1 }}>
-                {check.columns.map((column) => (
-                  <ColumnRow
-                    key={column.index}
-                    column={column}
-                    choice={choices[column.index]}
-                    check={check}
-                    taken={taken}
-                    disabled={importing}
-                    onChange={(next) => change(column.index, next)}
-                  />
-                ))}
-              </Stack>
-            </Box>
-          ) : null}
-          {missing.length > 0 ? (
-            <Alert severity="warning">
-              Choose which column holds the {missing.map((target) => target.label.toLowerCase()).join(' and the ')}. Every
-              lead needs both.
-            </Alert>
-          ) : null}
-          {result ? <Result result={result} /> : null}
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 2, pb: 1.5 }}>
-        <Button color={preview ? 'inherit' : 'error'} onClick={preview ? () => setPreview(null) : onClose} disabled={importing}>
-          {preview ? 'Back' : 'Close'}
-        </Button>
-        <Button
-          variant="contained"
-          disabled={
-            importing ||
-            !check ||
-            check.rows === 0 ||
-            missing.length > 0 ||
-            unnamed ||
-            (preview !== null && preview.created + preview.repeat_enquiries.length === 0)
-          }
-          onClick={() => void (preview ? runImport() : showPreview())}
-        >
-          {preview ? (importing ? 'Importing…' : 'Import') : importing ? 'Reading…' : 'Preview'}
-        </Button>
+        {result ? (
+          <>
+            <Button color="inherit" onClick={startOver}>
+              Import another file
+            </Button>
+            <Button variant="contained" onClick={onClose}>
+              Done
+            </Button>
+          </>
+        ) : (
+          <>
+            {step === 'file' ? null : (
+              <Button color="inherit" onClick={back} disabled={importing}>
+                Back
+              </Button>
+            )}
+            <Button
+              variant="contained"
+              disabled={
+                importing ||
+                !check ||
+                check.rows === 0 ||
+                (step !== 'file' && (missing.length > 0 || unnamed)) ||
+                (preview !== null && preview.created + preview.repeated === 0)
+              }
+              onClick={next}
+            >
+              {step === 'preview'
+                ? importing
+                  ? 'Importing…'
+                  : `Import ${preview?.created ? `${preview.created} ${preview.created === 1 ? 'lead' : 'leads'}` : ''}`.trim()
+                : importing
+                  ? 'Reading…'
+                  : 'Next'}
+            </Button>
+          </>
+        )}
       </DialogActions>
     </Dialog>
   )
 }
 
-function ColumnRow({
-  column,
-  choice,
-  check,
-  taken,
-  disabled,
-  onChange,
-}: {
-  column: UnknownColumn
-  choice: ColumnChoice
-  check: ImportCheck
-  taken: Set<string | null>
-  disabled: boolean
-  onChange: (next: Partial<ColumnChoice>) => void
-}) {
-  const value = choice.action === 'use' ? (choice.target ?? SKIP) : choice.action
-  return (
-    <Box sx={boxSx}>
-      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 220px' }, gap: 1, alignItems: 'center' }}>
-        <Box sx={{ minWidth: 0 }}>
-          <Typography variant="body2" fontWeight={600} noWrap title={column.name}>
-            {column.name}
-          </Typography>
-          <Typography variant="caption" color="text.secondary" noWrap component="p">
-            {column.samples.join(', ')}
-          </Typography>
-        </Box>
-        <TextField
-          select
-          size="small"
-          fullWidth
-          disabled={disabled}
-          value={value}
-          slotProps={{ htmlInput: { 'aria-label': `What to do with ${column.name}` } }}
-          onChange={(event) => {
-            const next = event.target.value
-            if (next === NEW || next === SKIP) onChange({ action: next, target: null })
-            else onChange({ action: 'use', target: next })
-          }}
-        >
-          {check.can_add_fields ? <MenuItem value={NEW}>Add as a new field</MenuItem> : null}
-          {check.targets.map((target) => (
-            <MenuItem
-              key={target.key}
-              value={target.key}
-              disabled={target.key !== NOTES && target.key !== value && taken.has(target.key)}
-            >
-              Put into {target.label}
-            </MenuItem>
-          ))}
-          <MenuItem value={SKIP}>Leave out</MenuItem>
-        </TextField>
-      </Box>
-      {choice.action === 'new' ? (
-        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 150px', gap: 1, mt: 1.25 }}>
-          <TextField
-            size="small"
-            label="Field name"
-            value={choice.label ?? ''}
-            disabled={disabled}
-            error={(choice.label ?? '').trim().length < 2}
-            slotProps={{ htmlInput: { maxLength: 40 } }}
-            onChange={(event) => onChange({ label: event.target.value })}
-          />
-          <TextField
-            select
-            size="small"
-            label="Type"
-            value={choice.field_type}
-            disabled={disabled}
-            onChange={(event) => onChange({ field_type: event.target.value as LeadFieldType })}
-          >
-            {FIELD_TYPE_OPTIONS.filter((option) => column.field_types.includes(option.value)).map((option) => (
-              <MenuItem key={option.value} value={option.value}>
-                {option.label}
-              </MenuItem>
-            ))}
-          </TextField>
-        </Box>
-      ) : null}
-    </Box>
-  )
-}
-
-function count(number: number, one: string, many: string) {
-  return `${number} ${number === 1 ? one : many}`
-}
-
-function Preview({ preview }: { preview: ImportPreview }) {
-  const facts = [
-    count(preview.created, 'new lead', 'new leads'),
-    preview.repeat_enquiries.length
-      ? count(preview.repeat_enquiries.length, 'customer asked again', 'customers asked again')
-      : '',
-    preview.skipped ? `${count(preview.skipped, 'row', 'rows')} left out` : '',
-  ].filter(Boolean)
-  return (
-    <>
-      <Box>
-        <Typography fontWeight={600}>{facts.join(', ')}</Typography>
-        <Typography variant="body2" color="text.secondary">
-          Nothing is saved yet.
-          {preview.new_fields.length ? ` New ${preview.new_fields.length === 1 ? 'field' : 'fields'}: ${preview.new_fields.join(', ')}.` : ''}
-          {preview.ignored_columns.length ? ` Left out: ${preview.ignored_columns.join(', ')}.` : ''}
-        </Typography>
-      </Box>
-      {preview.shares.length > 0 ? (
-        <Box sx={boxSx}>
-          <Typography variant="body2" fontWeight={600} sx={{ mb: 0.25 }}>
-            Who gets them
-          </Typography>
-          <Box sx={{ maxHeight: 120, overflow: 'auto' }}>
-            {preview.shares.map(([name, total]) => (
-              <Stack key={name} direction="row" sx={{ justifyContent: 'space-between', gap: 2 }}>
-                <Typography variant="body2" color="text.secondary" noWrap>
-                  {name}
-                </Typography>
-                <Typography variant="body2" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                  {total}
-                </Typography>
-              </Stack>
-            ))}
-          </Box>
-        </Box>
-      ) : null}
-      {preview.rows.length > 0 ? (
-        <Box sx={{ ...boxSx, py: 0 }}>
-          {preview.rows.map((row) => (
-            <Box key={row.row} sx={{ py: 1, '& + &': { borderTop: '1px solid', borderColor: 'divider' } }}>
-              <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
-                <b>{row.name}</b>, {row.mobile}
-              </Typography>
-              <Typography variant="caption" color="text.secondary" component="p" sx={{ overflowWrap: 'anywhere' }}>
-                {row.values.map(([label, value]) => `${label}: ${value}`).join(' · ')}
-              </Typography>
-            </Box>
-          ))}
-          {preview.created > preview.rows.length ? (
-            <Typography variant="caption" color="text.secondary" component="p" sx={{ pb: 1 }}>
-              and {preview.created - preview.rows.length} more
-            </Typography>
-          ) : null}
-        </Box>
-      ) : null}
-      <Result result={preview} isPreview />
-    </>
-  )
-}
-
-function Result({ result, isPreview = false }: { result: ImportResult; isPreview?: boolean }) {
+function Result({ result }: { result: ImportResult }) {
   return (
     <Stack spacing={1}>
-      {isPreview ? null : (
       <Alert severity={result.created + result.repeat_enquiries.length > 0 ? 'success' : 'warning'}>
         Imported {result.created} lead(s)
         {result.skipped ? `; skipped ${result.skipped}` : ''}.
       </Alert>
-      )}
       {result.repeat_enquiries.length > 0 ? (
         <Box sx={boxSx}>
           <Typography variant="body2" fontWeight={600}>
             Asked again
           </Typography>
           <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 0.5 }}>
-            {isPreview
-              ? 'These are leads you already have. The new enquiry goes into their history.'
-              : 'Written in the history of the lead you already have. Open leads are due for a call now.'}
+            Written in the history of the lead you already have. Open leads are due for a call now.
           </Typography>
           <Box sx={{ maxHeight: 140, overflow: 'auto' }}>
             {result.repeat_enquiries.map((item) => (
@@ -561,11 +399,6 @@ function Result({ result, isPreview = false }: { result: ImportResult; isPreview
       ) : null}
       {result.errors.length > 0 ? (
         <Box sx={{ ...boxSx, maxHeight: 180, overflow: 'auto' }}>
-          {isPreview ? (
-            <Typography variant="body2" fontWeight={600}>
-              Rows left out
-            </Typography>
-          ) : null}
           {result.errors.map((item) => (
             <Typography key={`${item.row}-${item.message}`} variant="body2" color="text.secondary">
               Row {item.row}

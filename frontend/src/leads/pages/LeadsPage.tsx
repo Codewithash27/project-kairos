@@ -67,6 +67,7 @@ import { DuplicateLeadDialog, duplicateMessage, type DuplicateWarning } from '..
 import { ImportLeadsDialog } from '../components/ImportLeadsDialog'
 import { useLeadStatusCounts } from '../components/LeadInsights'
 import { stageLabel, stageTone, useProjectStages } from '../stages'
+import { onImportAnnounced } from '../import-event'
 import { useAssignees } from '../useAssignees'
 import { useOpenLead } from '../useOpenLead'
 
@@ -388,6 +389,17 @@ export function LeadsPage() {
       void loadFieldsForProject(project.id)
     }
   }, [loadFieldsForProject, projectFilter, projects])
+
+  const showImported = useCallback(
+    (projectId: string) => {
+      setProjectFilter(projectId)
+      void load()
+      void loadFieldsForProject(projectId)
+    },
+    [load, loadFieldsForProject],
+  )
+
+  useEffect(() => onImportAnnounced(showImported), [showImported])
 
   const refreshFieldsAfterManage = useCallback(async () => {
     if (manageProjectId) {
@@ -1454,10 +1466,8 @@ export function LeadsPage() {
         assignees={canAssign ? assignees : []}
         onClose={() => setImportOpen(false)}
         onImported={(projectId, message) => {
-          setProjectFilter(projectId)
+          showImported(projectId)
           if (message) setNotice(message)
-          void load()
-          void loadFieldsForProject(projectId)
           refreshReminderBadge()
         }}
       />
